@@ -324,6 +324,27 @@ int main() {
     assert(!g_jni.pending_exception && g_jni.local_refs_allocated == g_jni.local_refs_deleted &&
            g_jni.push_frames == g_jni.pop_frames);
 
+    // 10. Boot loader (loader == nullptr), reflection failure, and PushLocalFrame failure
+    g_jni = {};
+    mgr.app_class_loader = nullptr;
+    dejavu_value boot_args[] = {str_val("java.lang.String"), str_val("length"), str_val("()I")};
+    assert(HookManager::Impl::lua_deoptimize(nullptr, &mgr, boot_args, 3, &res, err, sizeof(err)) ==
+           DEJAVU_OK);
+    assert(res.boolean_value == 1 && g_jni.last_loaded_name == "java/lang/String");
+    mgr.app_class_loader = &fake_loader;
+
+    g_jni = {};
+    g_jni.reflect_fails = true;
+    assert(HookManager::Impl::lua_deoptimize(nullptr, &mgr, args1, 3, &res, err, sizeof(err)) !=
+           DEJAVU_OK);
+    assert(!g_jni.pending_exception && g_jni.push_frames == g_jni.pop_frames);
+
+    g_jni = {};
+    g_jni.push_frame_fails = true;
+    assert(HookManager::Impl::lua_deoptimize(nullptr, &mgr, args1, 3, &res, err, sizeof(err)) !=
+           DEJAVU_OK);
+    assert(!g_jni.pending_exception && g_jni.push_frames == 0 && g_jni.pop_frames == 0);
+
     std::cout << "OK: hook.deoptimize and load_class safety contract\n";
     return 0;
 }

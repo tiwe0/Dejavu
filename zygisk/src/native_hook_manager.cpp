@@ -350,10 +350,13 @@ void instrument_thread_exit(size_t slot) {
 
 #if defined(__clang__)
 __attribute__((no_builtin("memcpy")))
+#elif defined(__GNUC__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 #endif
 void copy_fp_regs_inline(void *dst, const void *src) {
-    auto *d = static_cast<uint64_t *>(dst);
-    const auto *s = static_cast<const uint64_t *>(src);
+    using AliasedU64 = uint64_t __attribute__((__may_alias__));
+    auto *d = static_cast<AliasedU64 *>(dst);
+    const auto *s = static_cast<const AliasedU64 *>(src);
     asm volatile("" : "+r"(d), "+r"(s)::"memory");
     for (size_t i = 0; i < 64; ++i) {
         d[i] = s[i];
@@ -505,6 +508,9 @@ void NativeHookManager::publish_original(void *original, size_t patch_size, void
     }
 }
 
+#if defined(__clang__)
+__attribute__((no_builtin("memcpy")))
+#endif
 void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
     if (raw_ctx == nullptr) {
         return;

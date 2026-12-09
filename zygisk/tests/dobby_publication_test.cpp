@@ -245,6 +245,9 @@ int main() {
     assert(DobbyInstrumentWithPrepare(reinterpret_cast<void *>(0x190000), noop_inst, nullptr,
                                       &original) != 0);
     assert(std::strcmp(dejavu_dobby::LastHookFailureStage(), "invalid-argument") == 0);
+    assert(DobbyInstrumentWithPrepare(reinterpret_cast<void *>(0x190000), nullptr, prepared,
+                                      &original) != 0);
+    assert(std::strcmp(dejavu_dobby::LastHookFailureStage(), "invalid-argument") == 0);
     assert(DobbyInstrumentWithPrepare(reinterpret_cast<void *>(0x190002), noop_inst, prepared,
                                       &original) != 0);
     assert(std::strcmp(dejavu_dobby::LastHookFailureStage(), "unaligned-address") == 0);

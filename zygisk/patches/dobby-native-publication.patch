@@ -356,9 +356,9 @@
  }
  
 +static inline bool inst_is_load_store_exclusive(uint32_t instr) {
-+  // ARMv8-A Load/Store Exclusive (LDXR/LDAXR/LDXP/LDAXP/STXR/STLXR/STXP/STLXP):
-+  // bits[29:23] == 0b0010000 (excludes LDAR/STLR which have bit[23] == 1).
-+  return (instr & 0x3F800000U) == 0x08000000U;
++  // ARMv8-A Load/Store Exclusive (LDXR/LDAXR/STXR/STLXR B/H/W/X and LDXP/LDAXP/STXP/STLXP W/X):
++  // bits[29:23] == 0b0010000 excluding ARMv8.1-A LSE CASP* (bit[31] == 0 && bit[21] == 1).
++  return ((instr & 0x3FA00000U) == 0x08000000U) || ((instr & 0xBFA00000U) == 0x88200000U);
 +}
 +
  struct relo_ctx_t {
@@ -377,23 +377,31 @@
      if (inst_is_b_bl(inst)) {
        DEBUG_LOG("%d:relo <b_bl> at %p", relocated_insn_count++, origin_cursor());
  
-@@ -182,12 +195,11 @@
+@@ -182,10 +195,21 @@
        addr_t dst = origin_cursor() + offset;
        DEFINE_DATA_LABEL(dst, dst);
        {
 -        _ Ldr(TMP_REG_0, dst_data_label);
          if ((inst & UnconditionalBranchMask) == BL) {
 -          _ blr(TMP_REG_0);
--        } else {
--          _ br(TMP_REG_0);
-+          _ Mov(X(30), origin_cursor() + sizeof(uint32_t));
++          if (relo_size() + sizeof(uint32_t) >= preferred_relo_size()) {
++            // Last (or only) relocated instruction: preserve exact return address
++            // in original code so C++ unwinding and backtraces remain accurate.
++            _ Mov(X(30), origin_cursor() + sizeof(uint32_t));
++            _ Ldr(TMP_REG_0, dst_data_label);
++            _ br(TMP_REG_0);
++          } else {
++            // Earlier instruction in a multi-instruction patch: return into the
++            // relocated buffer so subsequent relocated instructions still execute.
++            _ Ldr(TMP_REG_0, dst_data_label);
++            _ blr(TMP_REG_0);
++          }
+         } else {
++          _ Ldr(TMP_REG_0, dst_data_label);
+           _ br(TMP_REG_0);
          }
-+        _ Ldr(TMP_REG_0, dst_data_label);
-+        _ br(TMP_REG_0);
        }
- 
-     } else if (inst_is_ldr_literal(inst)) {
-@@ -198,15 +210,36 @@
+@@ -198,15 +222,36 @@
  
        int rt = decode_rt(inst);
        char opc = bits(inst, 30, 31);
@@ -436,7 +444,7 @@
          }
        }
      } else if (inst_is_adr(inst)) {
-@@ -239,21 +272,22 @@
+@@ -239,21 +284,22 @@
  
        int64_t offset = decode_imm19_offset(inst);
        addr_t dst = origin_cursor() + offset;
@@ -468,7 +476,7 @@
          _ Emit(branch_inst);
          {
            _ Ldr(TMP_REG_0, dst_data_label);
-@@ -334,8 +368,12 @@
+@@ -334,8 +380,12 @@
  }
  
  void GenRelocateCode(void *buffer, CodeMemBlock *origin, CodeMemBlock *relocated, bool branch) {
@@ -1198,17 +1206,18 @@
      }
  
      void feature_set_arm_thumb(bool thumb) {
-@@ -69,6 +75,20 @@
+@@ -69,6 +75,21 @@
      return nullptr;
    }
  
 +  bool has_overlap(addr_t addr, size_t size) const {
 +    const size_t span = size ? size : 1;
-+    const addr_t end = addr + span;
++    const addr_t end = span > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + span;
 +    for (auto *entry : entries) {
 +      const addr_t existing_start = entry->patched.addr();
 +      const size_t existing_size = entry->patched.size ? entry->patched.size : 4;
-+      const addr_t existing_end = existing_start + existing_size;
++      const addr_t existing_end =
++          existing_size > UINTPTR_MAX - existing_start ? UINTPTR_MAX : existing_start + existing_size;
 +      if (addr < existing_end && existing_start < end) {
 +        return true;
 +      }
@@ -1219,7 +1228,7 @@
    Entry *remove(addr_t addr) {
      for (auto iter = entries.begin(); iter != entries.end(); iter++) {
        Entry *entry = *iter;
-@@ -93,6 +113,7 @@
+@@ -93,6 +114,7 @@
    }
  };
  
@@ -1241,17 +1250,23 @@
    }
 --- a/source/MemoryAllocator/MemoryAllocator.h
 +++ b/source/MemoryAllocator/MemoryAllocator.h
-@@ -81,6 +81,10 @@
+@@ -81,7 +81,15 @@
      if (!result) {
        {
          auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess);
+-        OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite);
 +        if (!page) {
 +          ERROR_LOG("failed to allocate code/data page");
 +          return {};
 +        }
-         OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite);
++        if (!OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite)) {
++          ERROR_LOG("failed to set permission on allocated code/data page");
++          OSMemory::Free(page, OSMemory::PageSize());
++          return {};
++        }
          auto page_allocator = new simple_linear_allocator_t((uint8_t *)page, OSMemory::PageSize());
          if (is_exec)
+           code_page_allocators.push_back(page_allocator);
 --- a/source/PlatformUtil/ProcessRuntime.h
 +++ b/source/PlatformUtil/ProcessRuntime.h
 @@ -4,7 +4,7 @@
@@ -1415,7 +1430,18 @@
    }
 --- a/source/core/assembler/assembler-arm64.h
 +++ b/source/core/assembler/assembler-arm64.h
-@@ -355,7 +355,32 @@
+@@ -251,6 +251,10 @@
+     int scale = 0;
+     if ((op & LoadStoreUnsignedOffsetFixed) == LoadStoreUnsignedOffsetFixed) {
+       scale = bits(op, 30, 31);
++      // 128-bit SIMD Q load/store uses size=00, V=1, opc<1>=1 -> 16-byte scale (4).
++      if (scale == 0 && bit(op, 26) == 1 && bit(op, 23) == 1) {
++        scale = 4;
++      }
+     }
+     return scale;
+   }
+@@ -355,7 +359,32 @@
    }
  
    void ldr(const CPURegister &rt, const MemOperand &src) {

@@ -371,6 +371,8 @@ in the target process, so the API rules above apply):
 ./dejavu native -p com.android.settings call libc.so getpid call.c
 ./dejavu native -p com.android.settings install-address 0x7abcdef000 replacement.c
 ./dejavu native -p com.android.settings install-address-file 0x7abcdef000 /data/.../hook.c
+./dejavu native -p com.android.settings instrument 0x7abcdef104 inst.c
+./dejavu native -p com.android.settings instrument-file 0x7abcdef104 /data/.../inst.c
 ./dejavu native -p com.android.settings stats <id>
 ./dejavu native -p com.android.settings uninstall <id>
 ./dejavu native -p com.android.settings clear
