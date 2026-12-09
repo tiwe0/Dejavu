@@ -137,6 +137,9 @@ bool HookManager::Impl::uninstall_record(Record *record, std::string *error) {
 }
 
 JNIEnv *HookManager::Impl::current_env() {
+    if (vm == nullptr) {
+        return nullptr;
+    }
     JNIEnv *env = nullptr;
     const jint status = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
     if (status == JNI_OK) {
@@ -227,6 +230,10 @@ bool HookManager::Impl::load_bridge(JNIEnv *env, std::string *error) {
 }
 
 jobject HookManager::Impl::load_class(JNIEnv *env, const std::string &name, jobject loader) {
+    if (env == nullptr || env->ExceptionCheck() || name.empty() ||
+        name.find('\0') != std::string::npos) {
+        return nullptr;
+    }
     if (loader == nullptr) {
         std::string path = name;
         for (char &character : path) {
@@ -237,10 +244,34 @@ jobject HookManager::Impl::load_class(JNIEnv *env, const std::string &name, jobj
         return env->FindClass(path.c_str());
     }
     jclass loader_class = env->FindClass("java/lang/ClassLoader");
+    if (env->ExceptionCheck() || loader_class == nullptr) {
+        if (loader_class != nullptr) {
+            env->DeleteLocalRef(loader_class);
+        }
+        return nullptr;
+    }
     jmethodID load =
         env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-    jstring class_name = env->NewStringUTF(name.c_str());
-    return env->CallObjectMethod(loader, load, class_name);
+    env->DeleteLocalRef(loader_class);
+    if (env->ExceptionCheck() || load == nullptr) {
+        return nullptr;
+    }
+    std::string dotted = name;
+    for (char &character : dotted) {
+        if (character == '/') {
+            character = '.';
+        }
+    }
+    jstring class_name = env->NewStringUTF(dotted.c_str());
+    if (env->ExceptionCheck() || class_name == nullptr) {
+        if (class_name != nullptr) {
+            env->DeleteLocalRef(class_name);
+        }
+        return nullptr;
+    }
+    jobject loaded = env->CallObjectMethod(loader, load, class_name);
+    env->DeleteLocalRef(class_name);
+    return loaded;
 }
 
 HookManager::Impl::Record *HookManager::Impl::install(
@@ -362,8 +393,37 @@ bool HookManager::Impl::deoptimize(JNIEnv *env, const std::string &class_name,
         set_error(error, "LSPlant deoptimize backend is unavailable");
         return false;
     }
+    if (class_name.empty() || method_name.empty() || signature.empty() ||
+        class_name.find('\0') != std::string::npos || method_name.find('\0') != std::string::npos ||
+        signature.find('\0') != std::string::npos) {
+        set_error(error, "hook.deoptimize expects non-empty class, method and JNI signature");
+        return false;
+    }
+    if (method_name == "<clinit>") {
+        set_error(error, "class initializer <clinit> cannot be deoptimized");
+        return false;
+    }
+    DejavuHookSignature parsed_signature;
+    if (!dejavu_parse_hook_signature(signature, &parsed_signature, error)) {
+        return false;
+    }
+    if (env->ExceptionCheck()) {
+        set_error(error, "pending JNI exception before deoptimize");
+        return false;
+    }
+    if (env->PushLocalFrame(16) != JNI_OK) {
+        env->ExceptionClear();
+        set_error(error, "unable to push JNI local frame");
+        return false;
+    }
+    struct LocalFrameGuard {
+        JNIEnv *env;
+        ~LocalFrameGuard() {
+            env->PopLocalFrame(nullptr);
+        }
+    } frame_guard{env};
+
     jobject loaded_class = nullptr;
-    bool owns_loaded_class = false;
 #if DEJAVU_RUN_DEVICE_STRESS
     if (class_name == kStressClassName) {
         loaded_class = stress_class;
@@ -371,17 +431,39 @@ bool HookManager::Impl::deoptimize(JNIEnv *env, const std::string &class_name,
 #endif
     {
         loaded_class = load_class(env, class_name, loader);
-        owns_loaded_class = loaded_class != nullptr;
     }
     if (env->ExceptionCheck() || loaded_class == nullptr) {
         env->ExceptionClear();
-        if (owns_loaded_class) {
-            env->DeleteLocalRef(loaded_class);
-        }
         set_error(error, "target class not found");
         return false;
     }
     jclass target_class = static_cast<jclass>(loaded_class);
+
+    // Reject dynamic Proxy classes before resolving methods to avoid corrupting
+    // proxy invoke entrypoints or inserting null ClassDefs into LSPlant.
+    jclass proxy_class = env->FindClass("java/lang/reflect/Proxy");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        proxy_class = nullptr;
+    }
+    if (proxy_class != nullptr) {
+        jmethodID is_proxy_method =
+            env->GetStaticMethodID(proxy_class, "isProxyClass", "(Ljava/lang/Class;)Z");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            is_proxy_method = nullptr;
+        }
+        if (is_proxy_method != nullptr) {
+            const jboolean is_proxy =
+                env->CallStaticBooleanMethod(proxy_class, is_proxy_method, target_class);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else if (is_proxy == JNI_TRUE) {
+                return true; // *deoptimized remains false
+            }
+        }
+    }
+
     bool is_static = false;
     jmethodID target_id = env->GetMethodID(target_class, method_name.c_str(), signature.c_str());
     if (target_id == nullptr) {
@@ -391,32 +473,48 @@ bool HookManager::Impl::deoptimize(JNIEnv *env, const std::string &class_name,
     }
     if (target_id == nullptr) {
         env->ExceptionClear();
-        if (owns_loaded_class) {
-            env->DeleteLocalRef(loaded_class);
-        }
         set_error(error, "target method and JNI signature not found");
         return false;
     }
     jobject target =
         env->ToReflectedMethod(target_class, target_id, is_static ? JNI_TRUE : JNI_FALSE);
-    if (owns_loaded_class) {
-        env->DeleteLocalRef(loaded_class);
-    }
     if (env->ExceptionCheck() || target == nullptr) {
         env->ExceptionClear();
-        if (target != nullptr) {
-            env->DeleteLocalRef(target);
-        }
         set_error(error, "unable to reflect target method");
         return false;
     }
-    const bool ok = backend->deoptimize(env, target);
-    const bool had_exception = env->ExceptionCheck() == JNI_TRUE;
-    if (had_exception) {
+
+    // Reject abstract and native executables before invoking LSPlant::Deoptimize.
+    // On Android 13-17 fallback paths, overwriting an abstract method's quick
+    // entrypoint with art_quick_to_interpreter_bridge crashes on invoke.
+    jclass member_class = env->FindClass("java/lang/reflect/Member");
+    if (env->ExceptionCheck()) {
         env->ExceptionClear();
+        member_class = nullptr;
     }
-    env->DeleteLocalRef(target);
-    if (had_exception) {
+    if (member_class != nullptr) {
+        jmethodID get_modifiers = env->GetMethodID(member_class, "getModifiers", "()I");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            get_modifiers = nullptr;
+        }
+        if (get_modifiers != nullptr) {
+            const jint modifiers = env->CallIntMethod(target, get_modifiers);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                constexpr jint kModifierNative = 0x0100;
+                constexpr jint kModifierAbstract = 0x0400;
+                if ((modifiers & (kModifierNative | kModifierAbstract)) != 0) {
+                    return true; // *deoptimized remains false
+                }
+            }
+        }
+    }
+
+    const bool ok = backend->deoptimize(env, target);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
         set_error(error, "LSPlant deoptimize threw an exception");
         return false;
     }

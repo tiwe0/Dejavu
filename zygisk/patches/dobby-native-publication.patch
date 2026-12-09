@@ -122,7 +122,7 @@
  }
 --- a/include/dobby.h
 +++ b/include/dobby.h
-@@ -121,13 +121,25 @@
+@@ -121,13 +121,27 @@
  // function inline hook
  int DobbyHook(void *address, void *fake_func, void **out_origin_func);
  
@@ -134,7 +134,9 @@
 +
  // dynamic binary instruction instrument
 -// for Arm64, can't access q8 - q31, unless enable full floating-point register pack
-+// ARM64 saves full x0-x30, sp, nzcv (in dmmpy_0), and q0-q31.
++// ARM64 saves x0-x29, sp, nzcv (in dmmpy_0), and q0-q31. Note: x17 is clobbered
++// as Dobby's branch scratch, and ctx->lr holds closure_trampoline's internal
++// return address (original x30 is saved at [ctx->sp - 8]).
  typedef void (*dobby_instrument_callback_t)(void *address, DobbyRegisterContext *ctx);
  int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler);
 +int DobbyInstrumentWithPrepare(void *address, dobby_instrument_callback_t pre_handler,
@@ -339,6 +341,147 @@
        // Entry not describing executable data. Skip to end of line to set up
        // reading the next entry.
        int c;
+--- a/source/InstructionRelocation/arm64/InstructionRelocationARM64.cc
++++ b/source/InstructionRelocation/arm64/InstructionRelocationARM64.cc
+@@ -5,6 +5,7 @@
+ #include "InstructionRelocation/arm64/InstructionRelocationARM64.h"
+ 
+ #include "dobby/dobby_internal.h"
++#include "dobby/dejavu_hook_diagnostics.h"
+ 
+ #include "core/arch/arm64/registers-arm64.h"
+ #include "core/assembler/assembler-arm64.h"
+@@ -107,6 +108,12 @@
+   return (instr & TestBranchFixedMask) == TestBranchFixed;
+ }
+ 
++static inline bool inst_is_load_store_exclusive(uint32_t instr) {
++  // ARMv8-A Load/Store Exclusive (LDXR/LDAXR/LDXP/LDAXP/STXR/STLXR/STXP/STLXP):
++  // bits[29:23] == 0b0010000 (excludes LDAR/STLR which have bit[23] == 1).
++  return (instr & 0x3F800000U) == 0x08000000U;
++}
++
+ struct relo_ctx_t {
+   addr_t cursor;
+   uint32_t relocated_insn_count;
+@@ -175,6 +182,12 @@
+     record_relo_start();
+ 
+     uint32_t inst = *(uint32_t *)origin_cursor();
++    if (inst_is_load_store_exclusive(inst)) {
++      dejavu_dobby::SetHookFailureStage("unsupported-instruction");
++      ERROR_LOG("refusing to relocate ARM64 exclusive instruction 0x%08x at %p", inst,
++                (void *)origin_cursor());
++      return -1;
++    }
+     if (inst_is_b_bl(inst)) {
+       DEBUG_LOG("%d:relo <b_bl> at %p", relocated_insn_count++, origin_cursor());
+ 
+@@ -182,12 +195,11 @@
+       addr_t dst = origin_cursor() + offset;
+       DEFINE_DATA_LABEL(dst, dst);
+       {
+-        _ Ldr(TMP_REG_0, dst_data_label);
+         if ((inst & UnconditionalBranchMask) == BL) {
+-          _ blr(TMP_REG_0);
+-        } else {
+-          _ br(TMP_REG_0);
++          _ Mov(X(30), origin_cursor() + sizeof(uint32_t));
+         }
++        _ Ldr(TMP_REG_0, dst_data_label);
++        _ br(TMP_REG_0);
+       }
+ 
+     } else if (inst_is_ldr_literal(inst)) {
+@@ -198,15 +210,36 @@
+ 
+       int rt = decode_rt(inst);
+       char opc = bits(inst, 30, 31);
++      char is_simd = bit(inst, 26);
+ 
+-      {
+-        _ Mov(TMP_REG_0, dst);
+-        if (opc == 0b00)
++      if (is_simd) {
++        if (opc == 0b00) {
++          _ Mov(TMP_REG_0, dst);
++          _ ldr(CPURegister::S(rt), MemOperand(TMP_REG_0, 0));
++        } else if (opc == 0b01) {
++          _ Mov(TMP_REG_0, dst);
++          _ ldr(CPURegister::D(rt), MemOperand(TMP_REG_0, 0));
++        } else if (opc == 0b10) {
++          _ Mov(TMP_REG_0, dst);
++          _ ldr(Q(rt), MemOperand(TMP_REG_0, 0));
++        } else {
++          dejavu_dobby::SetHookFailureStage("unsupported-instruction");
++          ERROR_LOG("unsupported SIMD ldr literal 0x%08x at %p", inst, (void *)origin_cursor());
++          return -1;
++        }
++      } else {
++        if (opc == 0b00) {
++          _ Mov(TMP_REG_0, dst);
+           _ ldr(W(rt), MemOperand(TMP_REG_0, 0));
+-        else if (opc == 0b01)
++        } else if (opc == 0b01) {
++          _ Mov(TMP_REG_0, dst);
+           _ ldr(X(rt), MemOperand(TMP_REG_0, 0));
+-        else {
+-          UNIMPLEMENTED();
++        } else if (opc == 0b10) {
++          _ Mov(TMP_REG_0, dst);
++          _ ldrsw(X(rt), MemOperand(TMP_REG_0, 0));
++        } else {
++          // PRFM (literal) is a prefetch hint; relocating as NOP preserves semantics.
++          _ nop();
+         }
+       }
+     } else if (inst_is_adr(inst)) {
+@@ -239,21 +272,22 @@
+ 
+       int64_t offset = decode_imm19_offset(inst);
+       addr_t dst = origin_cursor() + offset;
++      char cond = bits(inst, 0, 3);
++      DEFINE_DATA_LABEL(dst, dst);
+ 
+-      uint32_t branch_inst = inst;
+-      {
+-        char cond = bits(inst, 0, 3);
++      if ((cond & 0xE) == 0xE) {
++        // B.AL (0b1110) and B.NV (0b1111) are always taken in ARMv8-A.
++        _ Ldr(TMP_REG_0, dst_data_label);
++        _ br(TMP_REG_0);
++      } else {
++        uint32_t branch_inst = inst;
+         cond = cond ^ 1;
+         set_bits(branch_inst, 0, 3, cond);
+ 
+-        int64_t offset = 4 * 3;
+-        uint32_t imm19 = offset >> 2;
++        int64_t skip_offset = 4 * 3;
++        uint32_t imm19 = skip_offset >> 2;
+         set_bits(branch_inst, 5, 23, imm19);
+-      }
+ 
+-      DEFINE_DATA_LABEL(dst, dst);
+-
+-      {
+         _ Emit(branch_inst);
+         {
+           _ Ldr(TMP_REG_0, dst_data_label);
+@@ -334,8 +368,12 @@
+ }
+ 
+ void GenRelocateCode(void *buffer, CodeMemBlock *origin, CodeMemBlock *relocated, bool branch) {
++  (void)buffer;
+   relo_ctx_t ctx(origin);
+-  ctx.relocate(branch);
++  if (ctx.relocate(branch) != 0) {
++    *relocated = CodeMemBlock(0, 0);
++    return;
++  }
+   *relocated = ctx.relocated;
+ }
+ 
 --- a/source/InterceptRouting/InlineHookRouting.h
 +++ b/source/InterceptRouting/InlineHookRouting.h
 @@ -1,13 +1,16 @@
@@ -359,7 +502,7 @@
    }
  
    ~InlineHookRouting() = default;
-@@ -19,52 +22,94 @@
+@@ -19,52 +22,100 @@
    void BuildRouting() {
      __FUNC_CALL_TRACE__();
  
@@ -415,7 +558,7 @@
    }
 +  if (!atomic_patch)
 +    features::android::make_memory_readable(address, 4);
-+  if (gInterceptor.find((addr_t)address)) {
++  if (gInterceptor.has_overlap((addr_t)address, atomic_patch ? 4 : 1)) {
 +    dejavu_dobby::SetHookFailureStage("duplicate-target");
 +    return -1;
 +  }
@@ -446,6 +589,14 @@
 -
 -  if (out_origin_func) {
 -    *out_origin_func = (void *)entry->relocated.addr();
++  if (gInterceptor.has_overlap((addr_t)address, routing->trampoline_size())) {
++    dejavu_dobby::SetHookFailureStage("duplicate-target");
++    delete routing;
++    delete entry;
++    return -1;
+   }
+-  features::apple::arm64e_pac_strip_and_sign(*out_origin_func);
+-
 +  void *original = (void *)entry->relocated.addr();
 +  features::apple::arm64e_pac_strip_and_sign(original);
 +  // Register before activation: failures after byte publication must remain
@@ -455,9 +606,7 @@
 +    delete routing;
 +    delete entry;
 +    return -1;
-   }
--  features::apple::arm64e_pac_strip_and_sign(*out_origin_func);
--
++  }
    gInterceptor.add(entry);
 +  if (out_origin_func)
 +    *out_origin_func = original;
@@ -513,7 +662,7 @@
    }
  
    void GenerateInstrumentClosureTrampoline() {
-@@ -30,47 +34,102 @@
+@@ -30,47 +34,107 @@
      __FUNC_CALL_TRACE__();
  
      GenerateInstrumentClosureTrampoline();
@@ -573,15 +722,17 @@
  
    DEBUG_LOG("----- [DobbyInstrument: %p] -----", address);
  
-   auto entry = gInterceptor.find((addr_t)address);
-   if (entry) {
+-  auto entry = gInterceptor.find((addr_t)address);
+-  if (entry) {
 -    ERROR_LOG("%s already been instrumented.", address);
++  if (gInterceptor.has_overlap((addr_t)address, atomic_patch ? 4 : 1)) {
 +    dejavu_dobby::SetHookFailureStage("duplicate-target");
-+    ERROR_LOG("%p already been instrumented.", address);
++    ERROR_LOG("%p already been instrumented or overlaps an existing hook.", address);
      return -1;
    }
  
-   entry = new Interceptor::Entry((addr_t)address);
+-  entry = new Interceptor::Entry((addr_t)address);
++  auto entry = new Interceptor::Entry((addr_t)address);
    entry->pre_handler = pre_handler;
  
 -  auto routing = new InstrumentRouting(entry, pre_handler);
@@ -603,6 +754,12 @@
      return -1;
    }
 -
++  if (gInterceptor.has_overlap((addr_t)address, routing->trampoline_size())) {
++    dejavu_dobby::SetHookFailureStage("duplicate-target");
++    delete routing;
++    delete entry;
++    return -1;
++  }
 +  void *original = (void *)entry->relocated.addr();
 +  features::apple::arm64e_pac_strip_and_sign(original);
 +  if (!routing->PublishPreparedCode()) {
@@ -645,7 +802,7 @@
  Trampoline *GenerateNormalTrampolineBuffer(addr_t from, addr_t to);
  
  struct InterceptRouting {
-@@ -15,6 +19,7 @@
+@@ -15,21 +19,34 @@
    Trampoline *trampoline = 0;
    Trampoline *near_trampoline = 0;
    int error = 0;
@@ -653,7 +810,11 @@
  
    explicit InterceptRouting(Interceptor::Entry *entry) : entry(entry) {
    }
-@@ -25,11 +30,23 @@
+ 
+-  ~InterceptRouting() {
++  virtual ~InterceptRouting() {
+     if (trampoline) {
+       // TODO: free code block
        delete trampoline;
      }
      if (near_trampoline) {
@@ -722,13 +883,14 @@
      }
  
      auto code_addr = entry->addr;
-@@ -95,7 +127,10 @@
+@@ -95,7 +127,11 @@
      auto origin = CodeMemBlock(code_addr, preferred_size);
      auto relocated = CodeMemBlock(0, 0);
      GenRelocateCodeAndBranch((void *)code_addr, &origin, &relocated);
 -    if (relocated.size == 0) {
 +    if (relocated.size == 0 || !relocated.addr()) {
-+      dejavu_dobby::SetHookFailureStage("original-relocation");
++      if (!dejavu_dobby::LastHookFailureStage())
++        dejavu_dobby::SetHookFailureStage("original-relocation");
 +      ERROR_LOG("native hook original-relocation failed target=%p destination=%p",
 +                (void *)entry->addr, (void *)TrampolineTarget());
        error = 1;
@@ -1036,7 +1198,28 @@
      }
  
      void feature_set_arm_thumb(bool thumb) {
-@@ -93,6 +99,7 @@
+@@ -69,6 +75,20 @@
+     return nullptr;
+   }
+ 
++  bool has_overlap(addr_t addr, size_t size) const {
++    const size_t span = size ? size : 1;
++    const addr_t end = addr + span;
++    for (auto *entry : entries) {
++      const addr_t existing_start = entry->patched.addr();
++      const size_t existing_size = entry->patched.size ? entry->patched.size : 4;
++      const addr_t existing_end = existing_start + existing_size;
++      if (addr < existing_end && existing_start < end) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   Entry *remove(addr_t addr) {
+     for (auto iter = entries.begin(); iter != entries.end(); iter++) {
+       Entry *entry = *iter;
+@@ -93,6 +113,7 @@
    }
  };
  
@@ -1056,6 +1239,19 @@
  
      return MemBlock(fixed_addr, code_buffer->size());
    }
+--- a/source/MemoryAllocator/MemoryAllocator.h
++++ b/source/MemoryAllocator/MemoryAllocator.h
+@@ -81,6 +81,10 @@
+     if (!result) {
+       {
+         auto page = OSMemory::Allocate(OSMemory::PageSize(), kNoAccess);
++        if (!page) {
++          ERROR_LOG("failed to allocate code/data page");
++          return {};
++        }
+         OSMemory::SetPermission(page, OSMemory::PageSize(), is_exec ? kReadExecute : kReadWrite);
+         auto page_allocator = new simple_linear_allocator_t((uint8_t *)page, OSMemory::PageSize());
+         if (is_exec)
 --- a/source/PlatformUtil/ProcessRuntime.h
 +++ b/source/PlatformUtil/ProcessRuntime.h
 @@ -4,7 +4,7 @@
@@ -1069,9 +1265,25 @@
  
 --- a/source/TrampolineBridge/ClosureTrampolineBridge/arm64/ClosureTrampolineARM64.cc
 +++ b/source/TrampolineBridge/ClosureTrampolineBridge/arm64/ClosureTrampolineARM64.cc
-@@ -33,7 +33,10 @@
-   *(addr_t *)(tramp_buf + closure_tramp_off) = (addr_t)closure_tramp;
-   *(addr_t *)(tramp_buf + closure_bridge_addr_off) = (addr_t)closure_bridge_addr;
+@@ -27,13 +27,23 @@
+ 
+   auto tramp_size = closure_trampoline_asm_end_addr - closure_trampoline_asm_addr;
+   uint8_t tramp_buf[64] = {0};
+-  memcpy(tramp_buf, (void *)closure_trampoline_asm_addr, tramp_size);
+   const uint32_t closure_tramp_off = 9 * 4;
+   const uint32_t closure_bridge_addr_off = closure_tramp_off + 8;
+-  *(addr_t *)(tramp_buf + closure_tramp_off) = (addr_t)closure_tramp;
+-  *(addr_t *)(tramp_buf + closure_bridge_addr_off) = (addr_t)closure_bridge_addr;
++  if (tramp_size == 0 || tramp_size > sizeof(tramp_buf) ||
++      closure_bridge_addr_off + sizeof(addr_t) > tramp_size) {
++    delete closure_tramp;
++    return nullptr;
++  }
++  memcpy(tramp_buf, (void *)closure_trampoline_asm_addr, tramp_size);
++  const addr_t closure_tramp_val = (addr_t)closure_tramp;
++  const addr_t closure_bridge_val = (addr_t)closure_bridge_addr;
++  memcpy(tramp_buf + closure_tramp_off, &closure_tramp_val, sizeof(closure_tramp_val));
++  memcpy(tramp_buf + closure_bridge_addr_off, &closure_bridge_val, sizeof(closure_bridge_val));
    auto tramp_block = gMemoryAllocator.allocExecBlock(tramp_size);
 -  DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size);
 +  if (!tramp_block.addr() || DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size) != 0) {
@@ -1083,12 +1295,14 @@
  #define _ turbo_assembler_. // NOLINT: clang-tidy
 --- a/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm
 +++ b/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm
-@@ -10,8 +10,20 @@
+@@ -10,8 +10,22 @@
  
  .globl cdecl(closure_bridge_asm)
  cdecl(closure_bridge_asm):
 -// alloc stack, save {q0 - q7}
 -sub sp, sp, #(8 * 16)
++// bti c landing pad (NOP on pre-ARMv8.5-A cores)
++.inst 0xd503245f
 +// alloc stack, save {q0 - q31}
 +sub sp, sp, #(32 * 16)
 +stp q30, q31, [sp, #(30 * 16)]
@@ -1106,7 +1320,7 @@
  stp q6, q7, [sp, #(6 * 16)]
  stp q4, q5, [sp, #(4 * 16)]
  stp q2, q3, [sp, #(2 * 16)]
-@@ -41,20 +53,29 @@
+@@ -41,20 +55,22 @@
  
  // calc original sp
  add TMP_REG_0, sp, #(2 * 8) // closure trampoline reserved
@@ -1123,15 +1337,11 @@
  // call convention: x0 = register context, x1 = interceptor entry
  mov x0, sp
 -ldr x1, [sp, #(2 * 8 + 2 * 8 + 30 * 8 + 8 * 16)]
+-adrp TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGE
+-add TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF
+-blr TMP_REG_0
 +ldr x1, [sp, #(2 * 8 + 2 * 8 + 30 * 8 + 32 * 16)]
-+#if defined(__APPLE__)
- adrp TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGE
- add TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF
-+#else
-+adrp TMP_REG_0, cdecl(common_closure_bridge_handler)
-+add TMP_REG_0, TMP_REG_0, :lo12:cdecl(common_closure_bridge_handler)
-+#endif
- blr TMP_REG_0
++bl cdecl(common_closure_bridge_handler)
  
 -// restore stack, saved original sp
 +// restore nzcv and stack, saved original sp
@@ -1140,7 +1350,7 @@
  add sp, sp, #(2 * 8)
  
  // restore stack, saved {0}
-@@ -79,12 +100,24 @@
+@@ -79,20 +95,27 @@
  ldp x29, x30, [sp, #(28 * 8)]
  add sp, sp, #(30 * 8)
  
@@ -1167,6 +1377,15 @@
  
  ret
  
+ .globl cdecl(closure_bridge_asm_end)
+ cdecl(closure_bridge_asm_end):
+-
+-.data
+-.align 8
+-common_closure_bridge_handler_addr:
+-.quad cdecl(common_closure_bridge_handler)
+ #endif
+\ No newline at end of file
 --- a/source/TrampolineBridge/Trampoline/Trampoline.h
 +++ b/source/TrampolineBridge/Trampoline/Trampoline.h
 @@ -22,6 +22,7 @@
@@ -1177,6 +1396,59 @@
  
    Trampoline() : type(0), buffer() {
    }
+--- a/source/core/arch/arm64/registers-arm64.h
++++ b/source/core/arch/arm64/registers-arm64.h
+@@ -45,6 +45,14 @@
+     return CPURegister(code, 32, kRegister_32);
+   }
+ 
++  static constexpr CPURegister S(int code) {
++    return CPURegister(code, 32, kSIMD_FP_Register_S);
++  }
++
++  static constexpr CPURegister D(int code) {
++    return CPURegister(code, 64, kSIMD_FP_Register_D);
++  }
++
+   static constexpr CPURegister Q(int code) {
+     return CPURegister(code, 128, kSIMD_FP_Register_128);
+   }
+--- a/source/core/assembler/assembler-arm64.h
++++ b/source/core/assembler/assembler-arm64.h
+@@ -355,7 +355,32 @@
+   }
+ 
+   void ldr(const CPURegister &rt, const MemOperand &src) {
+-    LoadStore(OP_X(LDR), rt, src);
++    LoadStoreOp op = OP_X(LDR);
++    switch (rt.type()) {
++    case CPURegister::kRegister_32:
++      op = OP_W(LDR);
++      break;
++    case CPURegister::kRegister_X:
++      op = OP_X(LDR);
++      break;
++    case CPURegister::kSIMD_FP_Register_S:
++      op = OP_S(LDR);
++      break;
++    case CPURegister::kSIMD_FP_Register_D:
++      op = OP_D(LDR);
++      break;
++    case CPURegister::kSIMD_FP_Register_Q:
++      op = OP_Q(LDR);
++      break;
++    default:
++      UNREACHABLE();
++      break;
++    }
++    LoadStore(op, rt, src);
++  }
++
++  void ldrsw(const CPURegister &rt, const MemOperand &src) {
++    LoadStore(OP(LDRSW), rt, src);
+   }
+ 
+   void str(const CPURegister &rt, const MemOperand &src) {
 --- a/source/dobby/dejavu_hook_diagnostics.h
 +++ b/source/dobby/dejavu_hook_diagnostics.h
 @@ -0,0 +1,9 @@

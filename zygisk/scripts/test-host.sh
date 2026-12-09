@@ -55,8 +55,12 @@ bash "${ROOT_DIR}/tests/test-art-elf-resolver.sh"
 "${OUT_DIR}/root_helper_client_test"
 "${ROOT_DIR}/tests/test-native-hook-manager.sh"
 bash "${ROOT_DIR}/tests/test-lsplant-protection.sh"
+PYTHONDONTWRITEBYTECODE=1 python3 "${ROOT_DIR}/tests/hook_deoptimize_test.py"
 if [[ -f "${ROOT_DIR}/third_party/Dobby/.dejavu-native-patch" ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 "${ROOT_DIR}/tests/dobby_safety_test.py"
+elif [[ "${CI:-}" == "true" ]]; then
+    echo "error: Dobby safety tests require scripts/fetch-third-party.sh in CI" >&2
+    exit 1
 else
     echo "SKIP: Dobby safety tests require scripts/fetch-third-party.sh"
 fi

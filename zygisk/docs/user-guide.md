@@ -302,7 +302,7 @@ local changed = hook.clear()
 local ok = hook.deoptimize("com.example.Caller", "run", "()V")
 ```
 
-> 提示：在 Android 15（API 35+）上，部分短小方法或框架方法可能已被 ART AOT 内联到调用方，导致已安装成功的 Java hook 不触发；此时可对调用方执行 `hook.deoptimize(...)` 强制回退解释执行。此外，Android 15 上 `LSPlant` 使用 reflection fallback 替代 `GetMethodShorty` 属于正常路径。
+> 提示：在 Android 15（API 35+）上，部分短小方法或框架方法可能已被 ART AOT 内联到调用方，导致已安装成功的 Java hook 不触发；此时应先 `hook.install` 目标方法，再对调用方执行 `hook.deoptimize(...)` 强制后续调用回退解释执行。对 `native`、abstract/interface 或动态 `Proxy` 方法调用 `hook.deoptimize` 会安全返回 `false`（不抛 Lua 错误）；类/方法找不到或签名非法则会抛出 Lua 错误。此外，Android 15 上 `LSPlant` 使用 reflection fallback 替代 `GetMethodShorty` 属于正常路径。
 
 - `hook.list()` 返回每个用户 hook 的一行：`id<TAB>active|disabled<TAB>...`。
 - `remove` 和 `clear` 只改变逻辑状态，适合故障排查和快速回滚。
@@ -331,8 +331,7 @@ native.clear()
 - 替换函数必须命名为 `dejavu_native_target`，签名与目标函数一致；
   preamble 提供 `dejavu_native_original()`（调用原函数）、
   `dejavu_native_hit()`（命中计数）和 `dejavu_native_log()`。
-- 只支持**已加载模块的动态导出符号**（`dlopen(RTLD_NOLOAD)` + `dlsym`），
-  且目标必须位于可执行映射；目前仅 arm64。
+- 支持已加载模块符号（`dlopen(RTLD_NOLOAD)` + `dlsym` 以及 ELF 符号表回退）与绝对运行时地址（`native.install_address`），以及函数体中间指令安全插桩（`native.instrument` / `native.instrument_file`）；目标必须位于可执行映射，目前仅 arm64。
 - native 安装在激活前发布原 trampoline，入口仅使用单条四字节跳转；无法安全
   分配近跳板时拒绝安装。卸载恢复入口和权限，已暴露的 JIT/context 保留到进程
   退出，供已进入的回调完成；反复安装会保留内存，重启目标可回收。

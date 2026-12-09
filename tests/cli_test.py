@@ -191,25 +191,33 @@ class NativeAddressTest(unittest.TestCase):
         )
 
     def test_instrument_and_instrument_file_dispatch(self):
-        source = 'void dejavu_native_instrument(dejavu_reg_ctx *ctx) { dejavu_native_hit(); }'
+        source = 'void dejavu_native_instrument(dejavu_reg_ctx *ctx) { /* ]] ]=] */ dejavu_native_hit(); }'
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "inst.c"
-            path.write_text(source)
-            args = self.parse("instrument", "0x70001004", str(path))
+            path.write_text(source, encoding="utf-8")
+            args = self.parse("instrument", "0X0070001004", str(path))
             with mock.patch.object(cli, "exec_lua_file", return_value=31) as execute:
                 self.assertEqual(cli.command_native(args), 31)
             execute.assert_called_once_with(
                 args, "example.app",
-                f'local source = [[\n{source}\n]]\n'
+                f'local source = [==[\n{source}\n]==]\n'
                 'local id = native.instrument("0x70001004", source)\n'
                 'return id\n',
             )
-        file_args = self.parse("instrument-file", "0x70001008", "/data/local/tmp/inst.c")
+            missing = Path(directory) / "missing.c"
+            missing_args = self.parse("instrument", "0x70001004", str(missing))
+            with mock.patch.object(cli, "exec_lua_file") as execute:
+                with self.assertRaisesRegex(cli.CliError, "C source file not found"):
+                    cli.command_native(missing_args)
+                execute.assert_not_called()
+        file_args = self.parse(
+            "instrument-file", "0x70001008", '/data/local/tmp/"\\\ninst.c'
+        )
         with mock.patch.object(cli, "exec_inline", return_value=32) as execute:
             self.assertEqual(cli.command_native(file_args), 32)
         execute.assert_called_once_with(
             file_args, "example.app",
-            'return native.instrument_file("0x70001008", "/data/local/tmp/inst.c")',
+            'return native.instrument_file("0x70001008", "/data/local/tmp/\\\"\\\\\\ninst.c")',
         )
 
 

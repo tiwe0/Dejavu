@@ -21,6 +21,23 @@
          }
  
          handler(PrettyMethod_, PrettyMethodStatic_, PrettyMethodMirror_);
+--- a/lsplant/src/main/jni/common.cxx
++++ b/lsplant/src/main/jni/common.cxx
+@@ -151,9 +151,11 @@
+ }
+ 
+ inline void RecordDeoptimized(const art::dex::ClassDef *class_def, art::ArtMethod *art_method) {
+-    {
+-        deoptimized_classes_[class_def].emplace(art_method);
+-    }
++    deoptimized_classes_.lazy_emplace_l(
++        class_def, [&art_method](auto &it) { it.second.emplace(art_method); },
++        [&class_def, &art_method](const auto &ctor) {
++            ctor(class_def, phmap::flat_hash_set<art::ArtMethod *>{art_method});
++        });
+     deoptimized_methods_set_.insert(art_method);
+ }
+ 
 --- a/lsplant/src/main/jni/lsplant.cc
 +++ b/lsplant/src/main/jni/lsplant.cc
 @@ -744,8 +744,10 @@
@@ -45,17 +62,45 @@
      for (const auto &param : parameter_types) {
          out += type_to_shorty(param);
      }
-@@ -870,9 +872,10 @@
-         }
+@@ -871,8 +873,9 @@
          std::tie(built_class, hooker_field, hook_method, backup_method) = WrapScope(
              env,
--            BuildDex(env, callback_class_loader.get(),
+             BuildDex(env, callback_class_loader.get(),
 -                     __builtin_expect(is_proxy, 0) ? GetProxyMethodShorty(env, target_method)
 -                                                   : ArtMethod::GetMethodShorty(env, target_method),
-+            BuildDex(env, callback_class_loader.get(),
 +                     (__builtin_expect(is_proxy, 0) || !ArtMethod::HasGetMethodShorty())
 +                         ? GetProxyMethodShorty(env, target_method, target->IsConstructor())
 +                         : ArtMethod::GetMethodShorty(env, target_method),
                       is_static, target->IsConstructor() ? "constructor" : target_method_name.get(),
                       class_name.get(), callback_method_name.get()));
          if (!built_class || !hooker_field || !hook_method || !backup_method) {
+@@ -970,15 +973,23 @@
+         return false;
+     }
+     auto *art_method = ArtMethod::FromReflectedMethod(env, method);
+-    // record the original but not the backup
+-    RecordDeoptimized(art_method->GetDeclaringClass()->GetClassDef(), art_method);
+-    if (auto *backup = IsHooked(art_method); backup) {
+-        art_method = backup;
++    if (!art_method || art_method->IsNative() || art_method->IsAbstract()) {
++        return false;
+     }
+-    if (!art_method || art_method->IsNative()) {
++    auto *declaring_class = art_method->GetDeclaringClass();
++    if (!declaring_class || !declaring_class->GetClassDef()) {
+         return false;
+     }
+-    return ClassLinker::SetEntryPointsToInterpreter(art_method);
++    auto *target = art_method;
++    if (auto *backup = IsHooked(art_method); backup) {
++        if (backup->IsNative() || backup->IsAbstract()) {
++            return false;
++        }
++        target = backup;
++    }
++    // record the original (after validation) but not the backup
++    RecordDeoptimized(declaring_class->GetClassDef(), art_method);
++    return ClassLinker::SetEntryPointsToInterpreter(target);
+ }
+ 
+ [[maybe_unused]] void *GetNativeFunction(JNIEnv *env, jobject method) {

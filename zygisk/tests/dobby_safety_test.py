@@ -65,7 +65,7 @@ void TestSetDobbyStage(const char *stage) { dejavu_dobby::SetHookFailureStage(st
                                 function(near, 'bool PublishSafeNearTrampoline(') +
                                 function(near, 'void ReleaseSafeNearTrampoline('))
         destructor = temporary / 'safe-near-destructor.h'
-        destructor.write_text(function(routing, '  ~InterceptRouting()').replace('~InterceptRouting()', '~TestRouting()'))
+        destructor.write_text(function(routing, '  virtual ~InterceptRouting()').replace('virtual ~InterceptRouting()', '~TestRouting()'))
         (temporary / 'MemoryAllocator').mkdir()
         (temporary / 'MemoryAllocator/CodeMemBuffer.h').write_text('#pragma once\n#include "MemoryAllocator/MemoryAllocator.h"\nusing CodeMemBlock = MemBlock;\n')
         (temporary / 'Interceptor.h').write_text((DOBBY / 'source/Interceptor.h').read_text())

@@ -5,6 +5,7 @@
 
 #include <android/log.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -65,6 +66,13 @@ extern void dejavu_native_hit_context(unsigned long long context);
 )DEJAVU_INST";
 
 static_assert(sizeof(DejavuFpReg) == 16, "DejavuFpReg must be 16 bytes");
+static_assert(alignof(DejavuFpReg) == 8, "DejavuFpReg alignment must match TinyCC ABI");
+static_assert(offsetof(DejavuRegCtx, fp) == 232, "DejavuRegCtx::fp offset must match TinyCC ABI");
+static_assert(offsetof(DejavuRegCtx, lr) == 240, "DejavuRegCtx::lr offset must match TinyCC ABI");
+static_assert(offsetof(DejavuRegCtx, sp) == 248, "DejavuRegCtx::sp offset must match TinyCC ABI");
+static_assert(offsetof(DejavuRegCtx, nzcv) == 256,
+              "DejavuRegCtx::nzcv offset must match TinyCC ABI");
+static_assert(offsetof(DejavuRegCtx, pc) == 264, "DejavuRegCtx::pc offset must match TinyCC ABI");
 static_assert(offsetof(DejavuRegCtx, q) == 272, "DejavuRegCtx::q offset must match TinyCC ABI");
 static_assert(sizeof(DejavuRegCtx) == 784, "DejavuRegCtx size must match TinyCC ABI");
 
@@ -289,7 +297,69 @@ struct NativeCallContext {
 };
 
 thread_local NativeCallContext *tls_call_context = nullptr;
-thread_local bool tls_in_instrument_hook = false;
+
+// Lock-free, allocation-free, async-signal-safe per-thread reentrancy set.
+// Avoids Android API 26 emulated TLS (__emutls_get_address) which calls
+// pthread_mutex_lock/calloc and would deadlock if allocator/pthread code is instrumented.
+constexpr size_t kInstrumentActiveSlots = 128;
+std::atomic<uintptr_t> g_instrument_active_threads[kInstrumentActiveSlots] = {};
+
+inline uintptr_t current_instrument_thread_token() {
+    uintptr_t token = 0;
+#if defined(__aarch64__) && (defined(__ANDROID__) || defined(__linux__))
+    asm volatile("mrs %0, tpidr_el0" : "=r"(token));
+#else
+    token = reinterpret_cast<uintptr_t>(pthread_self());
+#endif
+    return token != 0 ? token : 1U;
+}
+
+bool instrument_thread_active() {
+    const uintptr_t token = current_instrument_thread_token();
+    for (size_t i = 0; i < kInstrumentActiveSlots; ++i) {
+        if (g_instrument_active_threads[i].load(std::memory_order_relaxed) == token) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool instrument_thread_enter(size_t *slot_out) {
+    const uintptr_t token = current_instrument_thread_token();
+    for (size_t i = 0; i < kInstrumentActiveSlots; ++i) {
+        if (g_instrument_active_threads[i].load(std::memory_order_relaxed) == token) {
+            return false;
+        }
+    }
+    const size_t start = (token >> 6) & (kInstrumentActiveSlots - 1);
+    for (size_t offset = 0; offset < kInstrumentActiveSlots; ++offset) {
+        const size_t index = (start + offset) & (kInstrumentActiveSlots - 1);
+        uintptr_t expected = 0;
+        if (g_instrument_active_threads[index].compare_exchange_strong(
+                expected, token, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            *slot_out = index;
+            return true;
+        }
+    }
+    return false;
+}
+
+void instrument_thread_exit(size_t slot) {
+    g_instrument_active_threads[slot].store(0, std::memory_order_release);
+}
+
+#if defined(__clang__)
+__attribute__((no_builtin("memcpy")))
+#endif
+void copy_fp_regs_inline(void *dst, const void *src) {
+    auto *d = static_cast<uint64_t *>(dst);
+    const auto *s = static_cast<const uint64_t *>(src);
+    asm volatile("" : "+r"(d), "+r"(s)::"memory");
+    for (size_t i = 0; i < 64; ++i) {
+        d[i] = s[i];
+    }
+    asm volatile("" ::: "memory");
+}
 
 void dobby_instrument_trampoline(void *address, DobbyRegisterContext *ctx) {
     NativeHookManager::dispatch_instrument(address, ctx);
@@ -436,9 +506,23 @@ void NativeHookManager::publish_original(void *original, size_t patch_size, void
 }
 
 void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
-    if (raw_ctx == nullptr || tls_in_instrument_hook) {
+    if (raw_ctx == nullptr) {
         return;
     }
+    size_t active_slot = 0;
+    if (!instrument_thread_enter(&active_slot)) {
+        return;
+    }
+    struct ReentrancyGuard {
+        size_t slot;
+        int saved_errno;
+        explicit ReentrancyGuard(size_t s) : slot(s), saved_errno(errno) {
+        }
+        ~ReentrancyGuard() {
+            errno = saved_errno;
+            instrument_thread_exit(slot);
+        }
+    } guard(active_slot);
     Record *matched = nullptr;
     for (Record *record = callback_records_.load(std::memory_order_acquire); record != nullptr;
          record = record->callback_next) {
@@ -451,19 +535,10 @@ void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
     if (matched == nullptr) {
         return;
     }
-    struct ReentrancyGuard {
-        bool previous;
-        ReentrancyGuard() : previous(tls_in_instrument_hook) {
-            tls_in_instrument_hook = true;
-        }
-        ~ReentrancyGuard() {
-            tls_in_instrument_hook = previous;
-        }
-    } guard;
     auto *ctx = static_cast<DobbyRegisterContext *>(raw_ctx);
-    DejavuRegCtx user_ctx = {};
-    user_ctx.pc = reinterpret_cast<uintptr_t>(address);
 #if defined(__arm64__) || defined(__aarch64__) || defined(DEJAVU_DOBBY_ARM64_CTX)
+    DejavuRegCtx user_ctx;
+    user_ctx.pc = reinterpret_cast<uintptr_t>(address);
     for (int i = 0; i < 29; ++i) {
         user_ctx.x[i] = ctx->general.x[i];
     }
@@ -471,17 +546,19 @@ void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
     user_ctx.sp = ctx->sp;
     // closure_trampoline_arm64.asm stores original x30 (LR) at [orig_sp - 8] before blr.
     uint64_t *saved_lr_slot =
-        ctx->sp >= 8 ? reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(ctx->sp - 8)) : nullptr;
+        (ctx->sp >= 8 && (ctx->sp & 0x7U) == 0)
+            ? reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(ctx->sp - 8))
+            : nullptr;
     user_ctx.lr = saved_lr_slot != nullptr ? *saved_lr_slot : ctx->lr;
     user_ctx.nzcv = ctx->dmmpy_0;
     static_assert(sizeof(user_ctx.q) == sizeof(ctx->floating.q));
-    std::memcpy(user_ctx.q, ctx->floating.q, sizeof(user_ctx.q));
+    copy_fp_regs_inline(user_ctx.q, ctx->floating.q);
 
     matched->instrument_callback(&user_ctx);
 
     for (int i = 0; i < 29; ++i) {
-        if (i == ARM64_TMP_REG_NDX_0) {
-            continue;
+        if (i == ARM64_TMP_REG_NDX_0 || i == 18) {
+            continue; // x17 = Dobby next-hop scratch; x18 = Android ShadowCallStack
         }
         ctx->general.x[i] = user_ctx.x[i];
     }
@@ -490,9 +567,11 @@ void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
         *saved_lr_slot = user_ctx.lr;
     }
     ctx->dmmpy_0 = user_ctx.nzcv;
-    std::memcpy(ctx->floating.q, user_ctx.q, sizeof(user_ctx.q));
+    copy_fp_regs_inline(ctx->floating.q, user_ctx.q);
 #else
     (void)ctx;
+    DejavuRegCtx user_ctx = {};
+    user_ctx.pc = reinterpret_cast<uintptr_t>(address);
     matched->instrument_callback(&user_ctx);
 #endif
 }
@@ -932,6 +1011,9 @@ void NativeHookManager::shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto &entry : records_) {
             Record *record = entry.second.get();
+            if (record->is_instrument) {
+                record->instrument_enabled.store(false, std::memory_order_release);
+            }
             if (record->exposed.load(std::memory_order_acquire) ||
                 record->restore_pending.load(std::memory_order_acquire)) {
                 // There is no safe quiescence proof for arbitrary native C callbacks.
@@ -981,7 +1063,7 @@ void NativeHookManager::log_message(const char *message) {
 }
 
 int NativeHookManager::in_hook() {
-    return tls_in_instrument_hook ? 1 : 0;
+    return instrument_thread_active() ? 1 : 0;
 }
 
 long long NativeHookManager::call_argument(unsigned int index) {

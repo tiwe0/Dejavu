@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: |
           if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
             sudo apt-get update
             sudo apt-get install -y \
               build-essential \
@@ -77,7 +77,7 @@ jobs:
       - name: Install dependencies
         run: |
           if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
             sudo apt-get update
             sudo apt-get install -y \
               build-essential \
@@ -239,7 +239,7 @@ jobs:
       - name: Install dependencies
         run: |
           if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
             sudo apt-get update
             sudo apt-get install -y \
               build-essential \
@@ -339,7 +339,7 @@ jobs:
       - name: Install dependencies
         run: |
           if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
             sudo apt-get update
             sudo apt-get install -y \
               build-essential \
@@ -374,6 +374,9 @@ jobs:
       - name: Build core first
         run: make android-arm64
       
+      - name: Fetch pinned third-party dependencies
+        run: ./zygisk/scripts/fetch-third-party.sh
+
       - name: Run Zygisk host tests
         run: make -C zygisk test
       

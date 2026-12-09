@@ -134,9 +134,11 @@ addresses; its ABI is unchanged.
 
 `native.instrument(address, c_source)` and
 `native.instrument_file(address, device_path)` patch a single atomic 4-byte
-ARM64 branch at `address` (which may be a function entry or any mid-function
+ARM64 branch at `address` (a function entry or eligible mid-function
 instruction) and route execution through a full register save/restore bridge
-before executing the relocated original instruction.
+before executing the relocated original instruction. `dejavu_native_original()`
+is not available inside `native.instrument`; execution automatically continues
+through the relocated original instruction after the callback returns.
 
 The C source must define `void dejavu_native_instrument(dejavu_reg_ctx *ctx)`:
 
@@ -149,12 +151,12 @@ typedef union dejavu_fp_reg {
 } dejavu_fp_reg;
 
 typedef struct dejavu_reg_ctx {
-    unsigned long long x[29]; /* x0..x28 (x17 is read-only: Dobby branch scratch) */
+    unsigned long long x[29]; /* x0..x28 (x17 clobbered by Dobby; x18 SCS read-only) */
     unsigned long long fp;    /* x29 */
     unsigned long long lr;    /* original x30 saved by closure trampoline */
     unsigned long long sp;    /* original sp (read-only) */
     unsigned long long nzcv;  /* ARM64 condition flags */
-    unsigned long long pc;    /* instrumented instruction address */
+    unsigned long long pc;    /* instrumented instruction address (read-only) */
     dejavu_fp_reg q[32];      /* full NEON/FP registers q0..q31 */
 } dejavu_reg_ctx;
 ```
@@ -185,15 +187,28 @@ CLI equivalents:
 ### Mid-function & hot-function stability notes
 
 - **Preserved state**: the ARM64 closure bridge saves and restores `x0`–`x16`,
-  `x18`–`x28`, `fp` (`x29`), original `lr` (`x30`), `nzcv` flags, and all 32
-  SIMD/FP registers `q0`–`q31`.
-- **`x17` (`IP1`) caveat**: ARM64 near-branch forwarding and the Dobby
-  trampoline epilogue use `x17` as scratch. Writes to `ctx->x[17]` are ignored,
-  and instructions that hold a live value in `x17` across the patched PC should
-  not be instrumented directly (pick an adjacent instruction where `x17` is dead).
+  `x18`–`x28`, `fp` (`x29`), original `lr` (`x30`), `nzcv` flags, all 32
+  SIMD/FP registers `q0`–`q31`, and thread `errno`.
+- **`x17` (`IP1`) & `x18` (SCS) caveats**:
+  - `x17` is overwritten by Dobby on entry to the closure trampoline and again
+    on exit to the relocated stub, so `ctx->x[17]` does not hold the target's
+    live `x17` value and writes to `ctx->x[17]` are ignored. Do not instrument
+    an instruction that depends on a live value in `x17` across the patched PC.
+  - `x18` is Android's ShadowCallStack register; writes to `ctx->x[18]` are
+    ignored and TinyCC reserves `x18` on Android so callbacks cannot corrupt it.
+- **Unsupported / restricted ARM64 instructions**:
+  - **LL/SC exclusive sequences (`ldxr`/`ldaxr`/`ldxp`…`stxr`/`stlxr`/`stxp`)**:
+    rejected at install time with `stage=unsupported-instruction` (and avoid
+    instrumenting other instructions between an `ldxr` and its matching `stxr`,
+    as the bridge clears the local exclusive monitor and would livelock).
+  - **BTI (`PROT_BTI`) binaries**: on ARMv8.5-A BTI-enforced devices, avoid
+    instrumenting the final instruction of a page (`(addr & (page_size - 1)) == page_size - 4`),
+    a `bti` landing pad, or a branch targeting another `PROT_BTI` page, because
+    relocated stubs return/jump via `br x17`.
 - **Lock-free dispatch & reentrancy guard**: `native.instrument` dispatches
-  without acquiring any mutex and automatically suppresses reentrant callback
-  invocations on the same thread (exposing `dejavu_native_in_hook()`).
+  without acquiring any mutex, without calling `libc` `memcpy`/emutls, and
+  automatically suppresses reentrant callback invocations on the same thread
+  (exposing `dejavu_native_in_hook()`).
 - **Hot functions**: avoid unconditional `dejavu_native_log(...)` or blocking
   calls inside high-frequency hot functions (such as allocators, tight loops, or
   libc I/O used by the agent's own RPC thread). Filter by thread/register/rate
@@ -392,8 +407,9 @@ of module/symbol names. It sends an exact hexadecimal string to the Lua API.
   is available, installation fails before activating the replacement. Search
   failure does not prove that every reachable page is unavailable. The strict
   path does not fall back to a multi-instruction entry patch or code caves.
-- **Backend failure stages.** Installation errors include `stage=near-allocation`,
-  `forward-patch`, `original-relocation` or `entry-activation` when that stage
+- **Backend failure stages.** Installation errors include `stage=closure-trampoline`,
+  `near-allocation`, `forward-patch`, `unsupported-instruction`,
+  `original-relocation` or `entry-activation` when that stage
   fails. The stage describes the failed operation; an undifferentiated Dobby
   `-1` alone does not establish that libc or a particular function is protected.
 - **Lifecycle reentry.** While a backend hook installation, instrumentation or

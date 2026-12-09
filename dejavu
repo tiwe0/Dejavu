@@ -700,7 +700,9 @@ def exec_inline(args: argparse.Namespace, process: str, code: str) -> int:
 
 
 def exec_lua_file(args: argparse.Namespace, process: str, script: str) -> int:
-    with tempfile.NamedTemporaryFile("w", suffix=".lua", delete=False) as handle:
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", suffix=".lua", delete=False
+    ) as handle:
         handle.write(script)
         path = Path(handle.name)
     try:
@@ -745,7 +747,10 @@ def command_native(args: argparse.Namespace) -> int:
         source_path = Path(args.source).expanduser()
         if not source_path.is_file():
             fail(f"C source file not found: {source_path}")
-        source = source_path.read_text(encoding="utf-8")
+        try:
+            source = source_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            fail(f"unable to read C source file {source_path}: {exc}")
         call_arguments = "".join(
             f", {lua_argument_literal(value)}" for value in args.arguments
         )
@@ -763,7 +768,10 @@ def command_native(args: argparse.Namespace) -> int:
         source_path = Path(args.source).expanduser()
         if not source_path.is_file():
             fail(f"C source file not found: {source_path}")
-        source = source_path.read_text(encoding="utf-8")
+        try:
+            source = source_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            fail(f"unable to read C source file {source_path}: {exc}")
         target = (
             lua_quote(args.address)
             if action in ("install_address", "instrument")
@@ -1206,8 +1214,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./dejavu watch hooks/demo.lua -p com.android.settings\n"
             "  ./dejavu native -p com.android.settings list\n"
             "  ./dejavu native -p com.android.settings install libc.so read hook.c\n"
+            "  ./dejavu native -p com.android.settings instrument 0x7abcdef104 inst.c\n"
             "  ./dejavu native -p com.android.settings call libc.so getpid call.c\n"
             "  ./dejavu native -p com.android.settings install-file libc.so read /data/local/tmp/hook.c\n"
+            "  ./dejavu native -p com.android.settings instrument-file 0x7abcdef104 /data/local/tmp/inst.c\n"
             "  ./dejavu native -p com.android.settings call-file libc.so getpid /data/local/tmp/call.c\n"
             "  ./dejavu java -p com.android.settings invoke java.lang.String valueOf '(I)Ljava/lang/String;' --arg 42\n"
             "  ./dejavu java -p com.android.settings load-dex /data/user_de/0/com.android.settings/files/probe.dex\n"

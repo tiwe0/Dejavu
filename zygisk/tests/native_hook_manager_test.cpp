@@ -73,7 +73,12 @@ void *cold_target = nullptr;
 std::vector<dejavu_module *> modules;
 std::unordered_map<std::string, const void *> helper_symbols;
 std::unordered_map<std::string, dejavu_host_function> lua_functions;
-bool address_mode = false;
+enum class InstallMode {
+    kSymbol = 0,
+    kAddress = 1,
+    kInstrument = 2,
+};
+InstallMode install_mode = InstallMode::kSymbol;
 thread_local const char *last_backend_failure_stage = nullptr;
 
 int register_function(dejavu_control_session *, const char *name_space, const char *name,
@@ -176,11 +181,20 @@ struct NativeHookManagerTest {
         return status;
     }
     bool install(unsigned long long *id, std::string *error) {
-        if (address_mode) {
+        if (install_mode == InstallMode::kAddress) {
             const std::string source = "int dejavu_native_target(int value) { return value; }";
             dejavu_value result{};
             const int status =
                 invoke("install_address", {address_value(), text_value(source)}, &result, error);
+            if (status == DEJAVU_OK)
+                *id = result.integer_value;
+            return status == DEJAVU_OK;
+        }
+        if (install_mode == InstallMode::kInstrument) {
+            const std::string source = "void dejavu_native_instrument(dejavu_reg_ctx *ctx) {}";
+            dejavu_value result{};
+            const int status =
+                invoke("instrument", {address_value(), text_value(source)}, &result, error);
             if (status == DEJAVU_OK)
                 *id = result.integer_value;
             return status == DEJAVU_OK;
@@ -296,6 +310,12 @@ extern "C" int DobbyInstrumentWithPrepare(void *, dobby_instrument_callback_t pr
     scenario.context = reinterpret_cast<unsigned long long>(opaque);
     scenario.instrument_dispatcher = pre_handler;
     prepare(cold_target, 4, opaque);
+    check_original(scenario.context);
+    auto hit = helper_symbols.find("dejavu_native_hit_context");
+    expect(hit != helper_symbols.end(), "runtime must register the native hit ABI helper");
+    reinterpret_cast<void (*)(unsigned long long)>(const_cast<void *>(hit->second))(
+        scenario.context);
+    ++scenario.observations_before_return;
     scenario.installed = true;
     ++scenario.activations;
     if (scenario.activated_failure)
@@ -459,7 +479,7 @@ void isolated_address_module_lifetime(void *handle) {
     {
         NativeHookManagerTest test;
         scenario.compile_failure = true;
-        address_mode = true;
+        install_mode = InstallMode::kAddress;
         unsigned long long id = 0;
         std::string error;
         expect(!test.install(&id, &error), "injected address compile failure");
@@ -852,6 +872,7 @@ void instrument_registers_reentrancy_and_lifecycle() {
         expect(ctx->pc == reinterpret_cast<uintptr_t>(cold_target), "pc matches target");
         expect(ctx->x[0] == 0x1111, "x0 preserved into callback");
         expect(ctx->x[17] == 0x1717, "x17 readable");
+        expect(ctx->x[18] == 0x1818, "x18 readable");
         expect(ctx->fp == 0x2929, "fp preserved into callback");
         expect(ctx->lr == 0x3030, "real saved LR read from [sp-8]");
         expect(ctx->nzcv == 0x60000000ULL, "nzcv preserved into callback");
@@ -859,14 +880,22 @@ void instrument_registers_reentrancy_and_lifecycle() {
                "q0..q31 preserved into callback");
         ctx->x[0] = 0x2222;
         ctx->x[17] = 0xdeadbeef; // must NOT clobber Dobby next-hop register
+        ctx->x[18] = 0xbad00018; // must NOT clobber Android ShadowCallStack register
         ctx->fp = 0x2a2a;
         ctx->lr = 0x3131;
+        ctx->sp = 0x1234; // read-only
+        ctx->pc = 0x5678; // read-only
         ctx->nzcv = 0xa0000000ULL;
         ctx->q[31].u64[0] = 0xcccc;
-        NativeHookManager::hit_for_id(active_ctx_id);
-        // Simulate reentrant invocation on the same thread; must be ignored!
+        errno = ENOENT; // must be restored after dispatch
+        auto hit = helper_symbols.find("dejavu_native_hit_context");
+        expect(hit != helper_symbols.end(), "dejavu_native_hit_context helper registered");
+        reinterpret_cast<void (*)(unsigned long long)>(const_cast<void *>(hit->second))(
+            scenario.context);
+        // Simulate reentrant invocation (same and different address); must be ignored!
         DobbyRegisterContext nested{};
         scenario.instrument_dispatcher(cold_target, &nested);
+        scenario.instrument_dispatcher(reinterpret_cast<void *>(0x44440000), &nested);
     };
 
     expect(test.invoke("instrument", {address_value(), text_value(src)}, &result, &error) ==
@@ -884,18 +913,23 @@ void instrument_registers_reentrancy_and_lifecycle() {
     ctx.dmmpy_0 = 0x60000000ULL;
     ctx.general.x[0] = 0x1111;
     ctx.general.x[17] = 0x1717;
+    ctx.general.x[18] = 0x1818;
     ctx.fp = 0x2929;
     ctx.lr = 0x9999; // trampoline internal return addr — must remain untouched!
     ctx.floating.q[0].u64[0] = 0xaaaa;
     ctx.floating.q[31].u64[1] = 0xbbbb;
+    errno = EINVAL;
     scenario.instrument_dispatcher(cold_target, &ctx);
 
+    expect(errno == EINVAL, "errno must be preserved across instrument callbacks");
     expect(callback_calls == 1, "reentrant call must be suppressed");
     expect(in_hook_seen == 1, "dejavu_native_in_hook must be 1 inside callback");
     expect(NativeHookManager::in_hook() == 0, "in_hook restored to 0 after callback");
     expect(ctx.general.x[0] == 0x2222, "x0 writeback applied");
     expect(ctx.general.x[17] == 0x1717, "x17 must remain untouched for next-hop branch");
+    expect(ctx.general.x[18] == 0x1818, "x18 must remain untouched for ShadowCallStack");
     expect(ctx.fp == 0x2a2a, "fp writeback applied");
+    expect(ctx.sp == reinterpret_cast<uintptr_t>(fake_stack + 2), "sp must stay read-only");
     expect(ctx.lr == 0x9999, "trampoline internal lr must not be overwritten");
     expect(fake_stack[1] == 0x3131, "user lr writeback updates [orig_sp - 8]");
     expect(ctx.dmmpy_0 == 0xa0000000ULL, "nzcv writeback updates dmmpy_0");
@@ -905,14 +939,15 @@ void instrument_registers_reentrancy_and_lifecycle() {
     stats_arg.type = DEJAVU_VALUE_INTEGER;
     stats_arg.integer_value = static_cast<long long>(active_ctx_id);
     expect(test.invoke("stats", {stats_arg}, &result, &error) == DEJAVU_OK, error);
-    expect(result.integer_value == 1, "instrument hit count incremented");
+    expect(result.integer_value == 2, "instrument hit count incremented by prepare + callback");
 
     // Uninstall disables callback even if a late trampoline dispatch arrives.
     expect(test.uninstall(active_ctx_id, &error), error);
     scenario.instrument_dispatcher(cold_target, &ctx);
     expect(callback_calls == 1, "uninstalled instrument callback must not fire");
 
-    // Re-instrumenting the same address via instrument_file must dispatch to the new callback.
+    // Re-instrumenting the same address via instrument_file must dispatch to the new callback,
+    // and shutdown() must disable instrument_enabled even if DobbyDestroy fails.
     static int second_calls = 0;
     second_calls = 0;
     scenario.custom_instrument_cb = [](DejavuRegCtx *) { ++second_calls; };
@@ -929,7 +964,13 @@ void instrument_registers_reentrancy_and_lifecycle() {
     scenario.instrument_dispatcher(cold_target, &ctx);
     expect(second_calls == 1 && callback_calls == 1,
            "re-instrumented address must route exclusively to the new active record");
-    expect(test.uninstall(static_cast<unsigned long long>(result.integer_value), &error), error);
+    scenario.destroy_failure = true;
+    test.manager.shutdown();
+    scenario.destroy_failure = false;
+    scenario.instrument_dispatcher(cold_target, &ctx);
+    expect(second_calls == 1,
+           "shutdown must disable instrument_enabled even if DobbyDestroy fails");
+    scenario.installed = false;
     scenario.custom_instrument_cb = nullptr;
 }
 } // namespace
@@ -981,11 +1022,15 @@ int main(int argc, char **argv) {
     instrument_registers_reentrancy_and_lifecycle();
     std::cout << "OK: mid-function instrument registers, LR slot, NZCV, Q0-Q31, reentrancy and "
                  "lifecycle\n";
-    for (bool use_address : {false, true}) {
-        address_mode = use_address;
+    for (InstallMode mode :
+         {InstallMode::kSymbol, InstallMode::kAddress, InstallMode::kInstrument}) {
+        install_mode = mode;
+        const char *label = mode == InstallMode::kSymbol
+                                ? "symbol: "
+                                : (mode == InstallMode::kAddress ? "address: " : "instrument: ");
         for (const auto &test : tests) {
             test.run();
-            std::cout << "OK: " << (use_address ? "address: " : "symbol: ") << test.name << '\n';
+            std::cout << "OK: " << label << test.name << '\n';
         }
     }
     dlclose(handle);

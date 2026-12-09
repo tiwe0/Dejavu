@@ -42,8 +42,8 @@ struct NativeCallArgument {
  * Function replacement hooks (`install`, `install_address`) must target a
  * function entry and define `dejavu_native_target` with the target signature.
  * Mid-function instrumentation (`instrument`, `instrument_file`) uses an atomic
- * 4-byte branch and preserves full ARM64 register state (x0-x28 except x17, fp,
- * lr, sp, nzcv, q0-q31); C source defines `void dejavu_native_instrument(dejavu_reg_ctx *ctx)`.
+ * 4-byte branch and preserves full ARM64 register state (x0-x28 except x17/x18,
+ * fp, lr, sp, nzcv, q0-q31); C source defines `void dejavu_native_instrument(dejavu_reg_ctx *ctx)`.
  * Inside either hook:
  *   void *dejavu_native_original(void);  // replacement hooks only
  *   void dejavu_native_hit(void);        // increment this hook's call counter
@@ -76,7 +76,9 @@ struct DejavuRegCtx {
     DejavuFpReg q[32];
 };
 
-using DejavuInstrumentCallback = void (*)(DejavuRegCtx *ctx);
+extern "C" {
+typedef void (*DejavuInstrumentCallback)(DejavuRegCtx *ctx);
+}
 
 class NativeHookManager {
   public:
