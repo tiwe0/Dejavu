@@ -105,6 +105,28 @@ int HookManager::Impl::lua_install(dejavu_control_session *, void *context,
     return DEJAVU_OK;
 }
 
+int HookManager::Impl::lua_deoptimize(dejavu_control_session *, void *context,
+                                      const dejavu_value *arguments, size_t argument_count,
+                                      dejavu_value *result, char *error, size_t error_size) {
+    auto *manager = static_cast<Impl *>(context);
+    if (argument_count != 3 || arguments[0].type != DEJAVU_VALUE_STRING ||
+        arguments[1].type != DEJAVU_VALUE_STRING || arguments[2].type != DEJAVU_VALUE_STRING) {
+        copy_error(error, error_size, "hook.deoptimize expects class, method, JNI signature");
+        return DEJAVU_ERROR_INVALID_ARGUMENT;
+    }
+    std::string deoptimize_error;
+    bool deoptimized = false;
+    if (!manager->deoptimize(manager->current_env(), value_string(arguments[0]),
+                             value_string(arguments[1]), value_string(arguments[2]),
+                             manager->app_class_loader, &deoptimized, &deoptimize_error)) {
+        copy_error(error, error_size, deoptimize_error);
+        return DEJAVU_ERROR_LUA_EXECUTE;
+    }
+    result->type = DEJAVU_VALUE_BOOLEAN;
+    result->boolean_value = deoptimized;
+    return DEJAVU_OK;
+}
+
 int HookManager::Impl::lua_list(dejavu_control_session *, void *context, const dejavu_value *,
                                 size_t argument_count, dejavu_value *result, char *error,
                                 size_t error_size) {

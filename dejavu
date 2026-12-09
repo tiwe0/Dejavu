@@ -720,10 +720,11 @@ def command_native(args: argparse.Namespace) -> int:
         return exec_inline(args, process, f"return native.uninstall({args.id})")
     if action == "clear":
         return exec_inline(args, process, "return native.clear()")
-    if action in ("install_file", "install_address_file"):
+    if action in ("install_file", "install_address_file", "instrument_file"):
         target = (
-            lua_quote(args.address) if action == "install_address_file" else
-            f"{lua_quote(args.module)}, {lua_quote(args.symbol)}"
+            lua_quote(args.address)
+            if action in ("install_address_file", "instrument_file")
+            else f"{lua_quote(args.module)}, {lua_quote(args.symbol)}"
         )
         return exec_inline(
             args,
@@ -758,14 +759,15 @@ def command_native(args: argparse.Namespace) -> int:
             ]
         ) + "\n"
         return exec_lua_file(args, process, script)
-    if action in ("install", "install_address"):
+    if action in ("install", "install_address", "instrument"):
         source_path = Path(args.source).expanduser()
         if not source_path.is_file():
             fail(f"C source file not found: {source_path}")
         source = source_path.read_text(encoding="utf-8")
         target = (
-            lua_quote(args.address) if action == "install_address" else
-            f"{lua_quote(args.module)}, {lua_quote(args.symbol)}"
+            lua_quote(args.address)
+            if action in ("install_address", "instrument")
+            else f"{lua_quote(args.module)}, {lua_quote(args.symbol)}"
         )
         script = "\n".join(
             [
@@ -1311,6 +1313,14 @@ def build_parser() -> argparse.ArgumentParser:
     address_parser.add_argument("address", type=native_address, help="positive decimal or 0x address")
     address_parser.add_argument("source", help="C file defining dejavu_native_target")
     address_parser.set_defaults(func=command_native)
+    instrument_parser = native_actions.add_parser(
+        "instrument", help="install a mid-function-safe native instrumentation hook at an address"
+    )
+    instrument_parser.add_argument(
+        "address", type=native_address, help="positive decimal or 0x instruction address"
+    )
+    instrument_parser.add_argument("source", help="C file defining dejavu_native_instrument")
+    instrument_parser.set_defaults(func=command_native)
     call_parser = native_actions.add_parser(
         "call", help="actively call a native function from a C wrapper source file"
     )
@@ -1343,6 +1353,17 @@ def build_parser() -> argparse.ArgumentParser:
     address_file_parser.add_argument("address", type=native_address, help="positive decimal or 0x address")
     address_file_parser.add_argument("path", help="device path to the C replacement source")
     address_file_parser.set_defaults(func=command_native)
+    instrument_file_parser = native_actions.add_parser(
+        "instrument-file",
+        help="install a mid-function-safe native instrumentation hook from a device C file",
+    )
+    instrument_file_parser.add_argument(
+        "address", type=native_address, help="positive decimal or 0x instruction address"
+    )
+    instrument_file_parser.add_argument(
+        "path", help="device path to the C instrumentation source"
+    )
+    instrument_file_parser.set_defaults(func=command_native)
     call_file_parser = native_actions.add_parser(
         "call-file", help="actively call a native function from a C file on the device"
     )

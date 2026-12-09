@@ -210,6 +210,7 @@ Agent 执行 `config/init.lua` 初始化持久 Lua 会话，再执行可选的�
 
 ```lua
 local id = hook.install(class_name, method_name, jni_signature, c_source)
+local ok = hook.deoptimize(class_name, method_name, jni_signature)
 local text = hook.list()
 local changed = hook.remove(id)
 local removed = hook.uninstall(id)
@@ -296,7 +297,12 @@ assert(not hook.uninstall(id2))
 
 -- 一次性逻辑禁用全部用户 hook
 local changed = hook.clear()
+
+-- 当目标方法被 AOT/JIT 内联到调用方导致 hook 未触发时，可反优化调用方方法
+local ok = hook.deoptimize("com.example.Caller", "run", "()V")
 ```
+
+> 提示：在 Android 15（API 35+）上，部分短小方法或框架方法可能已被 ART AOT 内联到调用方，导致已安装成功的 Java hook 不触发；此时可对调用方执行 `hook.deoptimize(...)` 强制回退解释执行。此外，Android 15 上 `LSPlant` 使用 reflection fallback 替代 `GetMethodShorty` 属于正常路径。
 
 - `hook.list()` 返回每个用户 hook 的一行：`id<TAB>active|disabled<TAB>...`。
 - `remove` 和 `clear` 只改变逻辑状态，适合故障排查和快速回滚。

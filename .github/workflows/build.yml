@@ -21,11 +21,14 @@ jobs:
       
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            git \
-            python3
+          if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            sudo apt-get update
+            sudo apt-get install -y \
+              build-essential \
+              git \
+              python3
+          fi
       
       - name: Run host smoke tests
         run: |
@@ -73,11 +76,14 @@ jobs:
       
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            git \
-            python3
+          if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            sudo apt-get update
+            sudo apt-get install -y \
+              build-essential \
+              git \
+              python3
+          fi
       
       - name: Build Android arm64 binary
         run: |
@@ -232,11 +238,14 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            git \
-            python3
+          if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            sudo apt-get update
+            sudo apt-get install -y \
+              build-essential \
+              git \
+              python3
+          fi
 
       - name: Build compatibility target
         env:
@@ -329,11 +338,14 @@ jobs:
       
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            git \
-            python3
+          if ! command -v gcc >/dev/null || ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+            sudo apt-get update
+            sudo apt-get install -y \
+              build-essential \
+              git \
+              python3
+          fi
 
       - name: Derive package metadata
         id: package-meta

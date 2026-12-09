@@ -8,7 +8,7 @@
 +  # Keep failure diagnostics in release builds; add the value-bearing macro
 +  # separately below rather than into the upstream space-joined flag string.
  endif ()
-
+ 
  set(compile_definitions "${compile_definitions} -DBUILD_WITH_TRAMPOLINE_ASM")
 @@ -331,6 +332,10 @@
  target_compile_definitions(dobby_static PRIVATE
@@ -18,11 +18,11 @@
 +  target_compile_definitions(dobby PRIVATE LOG_LEVEL=LOG_LEVEL_ERROR)
 +  target_compile_definitions(dobby_static PRIVATE LOG_LEVEL=LOG_LEVEL_ERROR)
 +endif ()
-
+ 
  # ---
-
+ 
 @@ -372,4 +377,4 @@
-
+ 
  if (SYSTEM.Darwin AND (NOT DOBBY_BUILD_KERNEL_MODE))
    include(cmake/platform/platform-darwin.cmake)
 -endif ()
@@ -33,7 +33,7 @@
 @@ -4,7 +4,12 @@
  #include <stddef.h>
  #include "pac_kit.h"
-
+ 
 -#include "PlatformUnifiedInterface/platform.h"
 +#if defined(ANDROID)
 +#include <stdint.h>
@@ -41,7 +41,7 @@
 +#include <unistd.h>
 +#include <sys/mman.h>
 +#endif
-
+ 
  #if defined(__arm64e__) && __has_feature(ptrauth_calls)
  #include <ptrauth.h>
 @@ -36,10 +41,29 @@
@@ -83,7 +83,7 @@
  #include <stdbool.h>
  #include <time.h>
 +#include <sys/time.h>
-
+ 
  #if defined(__linux__) || defined(__APPLE__)
  #include <unistd.h>
 @@ -74,7 +75,7 @@
@@ -92,7 +92,7 @@
      // os_log_with_args(&_os_log_default, 0x10, fmt_buffer, ap, (void *)&os_log_with_args);
 -    syslog(LOG_ALERT, out_buffer);
 +    syslog(LOG_ALERT, "%s", out_buffer);
-
+ 
      static int _logDescriptor = 0;
      if (0 && _logDescriptor == 0) {
 @@ -92,10 +93,10 @@
@@ -107,9 +107,9 @@
 +    syslog(LOG_ERR, "%s", out_buffer);
  #endif
    }
-
+ 
 @@ -113,9 +114,9 @@
-
+ 
    if (1 || !enable_syslog_ && log_file_ == nullptr) {
  #if defined(__ANDROID__)
 -    __android_log_print(ANDROID_LOG_INFO, NULL, out_buffer);
@@ -122,10 +122,10 @@
  }
 --- a/include/dobby.h
 +++ b/include/dobby.h
-@@ -121,6 +121,12 @@
+@@ -121,13 +121,25 @@
  // function inline hook
  int DobbyHook(void *address, void *fake_func, void **out_origin_func);
-
+ 
 +// ARM64 native hooks: publish the original trampoline before an atomic B patch.
 +// The callback must not allocate, log, call Dobby or throw. A failed activation
 +// may already have exposed the replacement; keep callback-owned state alive.
@@ -133,26 +133,29 @@
 +int DobbyHookWithPrepare(void *address, void *fake_func, dobby_hook_prepare_t prepare, void *opaque);
 +
  // dynamic binary instruction instrument
- // for Arm64, can't access q8 - q31, unless enable full floating-point register pack
+-// for Arm64, can't access q8 - q31, unless enable full floating-point register pack
++// ARM64 saves full x0-x30, sp, nzcv (in dmmpy_0), and q0-q31.
  typedef void (*dobby_instrument_callback_t)(void *address, DobbyRegisterContext *ctx);
-@@ -128,6 +134,10 @@
-
+ int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler);
++int DobbyInstrumentWithPrepare(void *address, dobby_instrument_callback_t pre_handler,
++                               dobby_hook_prepare_t prepare, void *opaque);
+ 
  // destroy and restore code patch
  int DobbyDestroy(void *address);
 +
 +// Returns whether hook bytes may be live, including post-write restoration failures.
 +// Prepared reservations and activation failures before writing return zero.
 +int DobbyIsHooked(void *address);
-
+ 
  const char *DobbyGetVersion();
-
+ 
 --- a/source/Backend/UserMode/ExecMemory/code-patch-tool-posix.cc
 +++ b/source/Backend/UserMode/ExecMemory/code-patch-tool-posix.cc
 @@ -1,37 +1,104 @@
 -
  #include "dobby/dobby_internal.h"
 -#include "core/arch/Cpu.h"
-
+ 
  #include <unistd.h>
  #include <sys/mman.h>
 +#include <stdint.h>
@@ -160,7 +163,7 @@
  #include <string.h>
 +#include <vector>
 +#include <errno.h>
-
+ 
  #if !defined(__APPLE__)
 +namespace {
 +struct PatchPage {
@@ -201,11 +204,6 @@
 -  int page_size = (int)sysconf(_SC_PAGESIZE);
 -  uintptr_t patch_page = ALIGN_FLOOR(address, page_size);
 -  uintptr_t patch_end_page = ALIGN_FLOOR((uintptr_t)address + buffer_size, page_size);
--
--  // change page permission as rwx
--  mprotect((void *)patch_page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
--  if (patch_page != patch_end_page) {
--    mprotect((void *)patch_end_page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
 +  const long runtime_page_size = sysconf(_SC_PAGESIZE);
 +  if (!address || !buffer || !buffer_size || runtime_page_size <= 0 ||
 +      (uintptr_t)address > UINTPTR_MAX - (buffer_size - 1))
@@ -217,15 +215,12 @@
 +  if (!CapturePatchPages(first, last, page_size, &pages)) {
 +    ERROR_LOG("native hook code-patch capture failed address=%p size=%u", address, buffer_size);
 +    return -1;
-   }
-
--  // patch buffer
--  memcpy(address, buffer, buffer_size);
--
--  // restore page permission
--  mprotect((void *)patch_page, page_size, PROT_READ | PROT_EXEC);
++  }
+ 
+-  // change page permission as rwx
+-  mprotect((void *)patch_page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
 -  if (patch_page != patch_end_page) {
--    mprotect((void *)patch_end_page, page_size, PROT_READ | PROT_EXEC);
+-    mprotect((void *)patch_end_page, page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
 +  size_t writable = 0;
 +  for (; writable < pages.size(); ++writable) {
 +    const auto &page = pages[writable];
@@ -242,18 +237,25 @@
 +      return -1;
 +    }
    }
-
--  addr_t clear_start_ = (addr_t)address;
--  ClearCache((void *)clear_start_, (void *)(clear_start_ + buffer_size));
+ 
+-  // patch buffer
+-  memcpy(address, buffer, buffer_size);
+-
+-  // restore page permission
+-  mprotect((void *)patch_page, page_size, PROT_READ | PROT_EXEC);
+-  if (patch_page != patch_end_page) {
+-    mprotect((void *)patch_end_page, page_size, PROT_READ | PROT_EXEC);
 +  if (buffer_size == sizeof(uint32_t) && ((uintptr_t)address % alignof(uint32_t)) == 0) {
 +    uint32_t instruction;
 +    memcpy(&instruction, buffer, sizeof(instruction));
 +    __atomic_store_n((uint32_t *)address, instruction, __ATOMIC_RELEASE);
 +  } else {
 +    memcpy(address, buffer, buffer_size);
-+  }
+   }
 +  ClearCache(address, (void *)((uintptr_t)address + buffer_size));
-+
+ 
+-  addr_t clear_start_ = (addr_t)address;
+-  ClearCache((void *)clear_start_, (void *)(clear_start_ + buffer_size));
 +  bool restored = true;
 +  for (const auto &page : pages) {
 +    if ((page.protection | PROT_READ | PROT_WRITE) != page.protection &&
@@ -281,26 +283,26 @@
 @@ -11,10 +11,11 @@
  #include <vector>
  #include <algorithm>
-
+ 
 +#undef LINE_MAX
  #define LINE_MAX 2048
-
+ 
  static bool memory_region_comparator(MemRange a, MemRange b) {
 -  return (a.start < b.start);
 +  return (a.start() < b.start());
  }
-
+ 
  stl::vector<MemRegion> regions;
 @@ -25,12 +26,11 @@
    if (fp == nullptr)
      return regions;
-
+ 
 -  while (!feof(fp)) {
 -    char line_buffer[LINE_MAX + 1];
 -    fgets(line_buffer, LINE_MAX, fp);
 +  char line_buffer[LINE_MAX + 1];
 +  while (fgets(line_buffer, sizeof(line_buffer), fp)) {
-
+ 
      // ignore the rest of characters
 -    if (strlen(line_buffer) == LINE_MAX && line_buffer[LINE_MAX] != '\n') {
 +    if (strlen(line_buffer) == LINE_MAX && line_buffer[LINE_MAX - 1] != '\n') {
@@ -310,7 +312,7 @@
 @@ -67,8 +67,12 @@
        return regions;
      }
-
+ 
 +    if (region_end <= region_start)
 +      continue;
      MemoryPermission permission;
@@ -324,13 +326,13 @@
 @@ -101,12 +105,11 @@
    if (fp == nullptr)
      return *modules;
-
+ 
 -  while (!feof(fp)) {
 -    char line_buffer[LINE_MAX + 1];
 -    fgets(line_buffer, LINE_MAX, fp);
 +  char line_buffer[LINE_MAX + 1];
 +  while (fgets(line_buffer, sizeof(line_buffer), fp)) {
-
+ 
      // ignore the rest of characters
 -    if (strlen(line_buffer) == LINE_MAX && line_buffer[LINE_MAX] != '\n') {
 +    if (strlen(line_buffer) == LINE_MAX && line_buffer[LINE_MAX - 1] != '\n') {
@@ -341,26 +343,26 @@
 +++ b/source/InterceptRouting/InlineHookRouting.h
 @@ -1,13 +1,16 @@
  #pragma once
-
+ 
  #include "dobby/common.h"
 +#include "dobby/dejavu_hook_diagnostics.h"
  #include "InterceptRouting/InterceptRouting.h"
  #include "TrampolineBridge/ClosureTrampolineBridge/ClosureTrampoline.h"
-
+ 
  struct InlineHookRouting : InterceptRouting {
    addr_t fake_func;
-
+ 
 -  InlineHookRouting(Interceptor::Entry *entry, addr_t fake_func) : InterceptRouting(entry), fake_func(fake_func) {
 +  InlineHookRouting(Interceptor::Entry *entry, addr_t fake_func, bool atomic_patch = false)
 +      : InterceptRouting(entry), fake_func(fake_func) {
 +    require_atomic_patch = atomic_patch;
    }
-
+ 
    ~InlineHookRouting() = default;
 @@ -19,52 +22,94 @@
    void BuildRouting() {
      __FUNC_CALL_TRACE__();
-
+ 
 -    GenerateTrampoline();
 -
 +    if (!GenerateTrampoline()) {
@@ -376,7 +378,7 @@
      BackupOriginCode();
    }
  };
-
+ 
 -PUBLIC inline int DobbyHook(void *address, void *fake_func, void **out_origin_func) {
 -  __FUNC_CALL_TRACE__();
 -  if (!address) {
@@ -389,29 +391,17 @@
 +  dejavu_dobby::ResetHookFailureStage();
 +  if (!address || !fake_func || (atomic_patch && !prepare)) {
 +    dejavu_dobby::SetHookFailureStage("invalid-argument");
-+    return -1;
-+  }
+     return -1;
+   }
+-
 +#if !defined(TARGET_ARCH_ARM64)
 +  if (atomic_patch) {
 +    dejavu_dobby::SetHookFailureStage("unsupported-architecture");
 +    return -1;
 +  }
 +#endif
-+  features::apple::arm64e_pac_strip(address);
-+  features::apple::arm64e_pac_strip(fake_func);
-+  if (atomic_patch && ((addr_t)address % 4 != 0 || (addr_t)fake_func % 4 != 0)) {
-+    dejavu_dobby::SetHookFailureStage("unaligned-address");
-+    return -1;
-+  }
-+  if (!atomic_patch)
-+    features::android::make_memory_readable(address, 4);
-+  if (gInterceptor.find((addr_t)address)) {
-+    dejavu_dobby::SetHookFailureStage("duplicate-target");
-     return -1;
-   }
-
--  features::apple::arm64e_pac_strip(address);
--  features::apple::arm64e_pac_strip(fake_func);
+   features::apple::arm64e_pac_strip(address);
+   features::apple::arm64e_pac_strip(fake_func);
 -  features::android::make_memory_readable(address, 4);
 -
 -  DEBUG_LOG("----- [DobbyHook: %p] -----", address);
@@ -419,10 +409,29 @@
 -  auto entry = gInterceptor.find((addr_t)address);
 -  if (entry) {
 -    ERROR_LOG("%p already been hooked.", address);
++  if (atomic_patch && ((addr_t)address % 4 != 0 || (addr_t)fake_func % 4 != 0)) {
++    dejavu_dobby::SetHookFailureStage("unaligned-address");
+     return -1;
+   }
++  if (!atomic_patch)
++    features::android::make_memory_readable(address, 4);
++  if (gInterceptor.find((addr_t)address)) {
++    dejavu_dobby::SetHookFailureStage("duplicate-target");
++    return -1;
++  }
+ 
+-  entry = new Interceptor::Entry((addr_t)address);
 +  auto entry = new Interceptor::Entry((addr_t)address);
-+  entry->fake_func_addr = (addr_t)fake_func;
+   entry->fake_func_addr = (addr_t)fake_func;
+-
+-  auto routing = new InlineHookRouting(entry, (addr_t)fake_func);
+-  routing->BuildRouting();
+-  routing->Active();
 +  auto routing = new InlineHookRouting(entry, (addr_t)fake_func, atomic_patch);
-+  entry->routing = routing;
+   entry->routing = routing;
+-
+-  if (routing->error) {
+-    ERROR_LOG("build routing error.");
 +  routing->BuildRouting();
 +  if (routing->error || !entry->relocated.addr() ||
 +      (atomic_patch && (routing->trampoline_size() != 4 || entry->patched.size != 4))) {
@@ -435,16 +444,8 @@
      return -1;
    }
 -
--  entry = new Interceptor::Entry((addr_t)address);
--  entry->fake_func_addr = (addr_t)fake_func;
--
--  auto routing = new InlineHookRouting(entry, (addr_t)fake_func);
--  routing->BuildRouting();
--  routing->Active();
--  entry->routing = routing;
--
--  if (routing->error) {
--    ERROR_LOG("build routing error.");
+-  if (out_origin_func) {
+-    *out_origin_func = (void *)entry->relocated.addr();
 +  void *original = (void *)entry->relocated.addr();
 +  features::apple::arm64e_pac_strip_and_sign(original);
 +  // Register before activation: failures after byte publication must remain
@@ -453,9 +454,11 @@
 +    dejavu_dobby::SetHookFailureStage("forward-patch");
 +    delete routing;
 +    delete entry;
-     return -1;
++    return -1;
    }
-+  gInterceptor.add(entry);
+-  features::apple::arm64e_pac_strip_and_sign(*out_origin_func);
+-
+   gInterceptor.add(entry);
 +  if (out_origin_func)
 +    *out_origin_func = original;
 +  if (prepare)
@@ -470,43 +473,163 @@
 +  }
 +  return routing->error ? -1 : 0;
 +}
-
--  if (out_origin_func) {
--    *out_origin_func = (void *)entry->relocated.addr();
--  }
--  features::apple::arm64e_pac_strip_and_sign(*out_origin_func);
+ 
+-  return 0;
 +PUBLIC inline int DobbyHook(void *address, void *fake_func, void **out_origin_func) {
 +  return DobbyHookPreparedImpl(address, fake_func, out_origin_func, nullptr, nullptr, false);
 +}
-
--  gInterceptor.add(entry);
--
--  return 0;
++
 +PUBLIC inline int DobbyHookWithPrepare(void *address, void *fake_func,
 +                                       dobby_hook_prepare_t prepare, void *opaque) {
 +  return DobbyHookPreparedImpl(address, fake_func, nullptr, prepare, opaque, true);
  }
 --- a/source/InterceptRouting/InstrumentRouting.h
 +++ b/source/InterceptRouting/InstrumentRouting.h
-@@ -40,6 +40,9 @@
+@@ -1,13 +1,17 @@
+ #pragma once
+ 
+ #include "dobby/common.h"
++#include "dobby/dejavu_hook_diagnostics.h"
+ #include "InterceptRouting/InterceptRouting.h"
+ #include "TrampolineBridge/ClosureTrampolineBridge/ClosureTrampoline.h"
+ 
+ struct InstrumentRouting : InterceptRouting {
+   ClosureTrampoline *instrument_tramp = nullptr;
+ 
+-  InstrumentRouting(Interceptor::Entry *entry, dobby_instrument_callback_t pre_handler) : InterceptRouting(entry) {
++  InstrumentRouting(Interceptor::Entry *entry, dobby_instrument_callback_t pre_handler, bool atomic_patch = false)
++      : InterceptRouting(entry) {
++    (void)pre_handler;
++    require_atomic_patch = atomic_patch;
+   }
+ 
+   ~InstrumentRouting() {
+@@ -18,7 +22,7 @@
+   }
+ 
+   addr_t TrampolineTarget() override {
+-    return instrument_tramp->addr();
++    return instrument_tramp ? instrument_tramp->addr() : 0;
+   }
+ 
+   void GenerateInstrumentClosureTrampoline() {
+@@ -30,47 +34,102 @@
+     __FUNC_CALL_TRACE__();
+ 
+     GenerateInstrumentClosureTrampoline();
++    if (!instrument_tramp || !instrument_tramp->addr()) {
++      if (!dejavu_dobby::LastHookFailureStage())
++        dejavu_dobby::SetHookFailureStage("closure-trampoline");
++      error = 1;
++      return;
++    }
+ 
+-    GenerateTrampoline();
++    if (!GenerateTrampoline()) {
++      if (!dejavu_dobby::LastHookFailureStage())
++        dejavu_dobby::SetHookFailureStage("entry-trampoline");
++      error = 1;
++      return;
++    }
+ 
+     GenerateRelocatedCode();
++    if (error || !entry->relocated.addr() || !entry->patched.size)
++      return;
+ 
+     BackupOriginCode();
+   }
  };
-
- PUBLIC inline int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler) {
+ 
+-PUBLIC inline int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler) {
++static inline int DobbyInstrumentPreparedImpl(void *address, dobby_instrument_callback_t pre_handler,
++                                              dobby_hook_prepare_t prepare, void *opaque, bool atomic_patch) {
 +  dejavu_dobby::HookMutationScope mutation(gInterceptorMutex);
 +  if (!mutation.entered())
 +    return dejavu_dobby::kHookMutationReentrant;
++  dejavu_dobby::ResetHookFailureStage();
    __FUNC_CALL_TRACE__();
-   if (!address) {
-     ERROR_LOG("address is 0x0.");
-@@ -53,7 +56,7 @@
-
+-  if (!address) {
+-    ERROR_LOG("address is 0x0.");
++  if (!address || (atomic_patch && (!pre_handler || !prepare))) {
++    dejavu_dobby::SetHookFailureStage("invalid-argument");
++    ERROR_LOG("invalid DobbyInstrument argument address=%p pre_handler=%p.", address, (void *)pre_handler);
+     return -1;
+   }
++#if !defined(TARGET_ARCH_ARM64)
++  if (atomic_patch) {
++    dejavu_dobby::SetHookFailureStage("unsupported-architecture");
++    return -1;
++  }
++#endif
+ 
+   features::apple::arm64e_pac_strip(address);
+-  features::android::make_memory_readable(address, 4);
++  if (atomic_patch && ((addr_t)address % 4 != 0)) {
++    dejavu_dobby::SetHookFailureStage("unaligned-address");
++    return -1;
++  }
++  if (!atomic_patch)
++    features::android::make_memory_readable(address, 4);
+ 
+   DEBUG_LOG("----- [DobbyInstrument: %p] -----", address);
+ 
    auto entry = gInterceptor.find((addr_t)address);
    if (entry) {
 -    ERROR_LOG("%s already been instrumented.", address);
++    dejavu_dobby::SetHookFailureStage("duplicate-target");
 +    ERROR_LOG("%p already been instrumented.", address);
      return -1;
    }
-
+ 
+   entry = new Interceptor::Entry((addr_t)address);
+   entry->pre_handler = pre_handler;
+ 
+-  auto routing = new InstrumentRouting(entry, pre_handler);
+-  routing->BuildRouting();
+-  routing->Active();
++  auto routing = new InstrumentRouting(entry, pre_handler, atomic_patch);
+   entry->routing = routing;
+-
+-  if (routing->error) {
+-    ERROR_LOG("build routing error.");
++  routing->BuildRouting();
++  if (routing->error || !entry->relocated.addr() ||
++      (atomic_patch && (routing->trampoline_size() != 4 || entry->patched.size != 4))) {
++    if (!dejavu_dobby::LastHookFailureStage())
++      dejavu_dobby::SetHookFailureStage("non-atomic-patch");
++    ERROR_LOG("native instrument build failed target=%p stage=%s", address, dejavu_dobby::LastHookFailureStage());
++    delete routing;
++    delete entry;
+     return -1;
+   }
+-
++  void *original = (void *)entry->relocated.addr();
++  features::apple::arm64e_pac_strip_and_sign(original);
++  if (!routing->PublishPreparedCode()) {
++    dejavu_dobby::SetHookFailureStage("forward-patch");
++    delete routing;
++    delete entry;
++    return -1;
++  }
+   gInterceptor.add(entry);
++  if (prepare)
++    prepare(original, routing->trampoline_size(), opaque);
++  routing->Active();
++  if (!entry->bytes_published) {
++    gInterceptor.remove((addr_t)address);
++  }
++  return routing->error ? -1 : 0;
++}
+ 
+-  return 0;
++PUBLIC inline int DobbyInstrument(void *address, dobby_instrument_callback_t pre_handler) {
++  return DobbyInstrumentPreparedImpl(address, pre_handler, nullptr, nullptr, false);
++}
++
++PUBLIC inline int DobbyInstrumentWithPrepare(void *address, dobby_instrument_callback_t pre_handler,
++                                             dobby_hook_prepare_t prepare, void *opaque) {
++  return DobbyInstrumentPreparedImpl(address, pre_handler, prepare, opaque, true);
+ }
 --- a/source/InterceptRouting/InterceptRouting.h
 +++ b/source/InterceptRouting/InterceptRouting.h
 @@ -6,8 +6,12 @@
@@ -514,23 +637,23 @@
  #include "RoutingPlugin.h"
  #include "NearBranchTrampoline/NearBranchTrampoline.h"
 +#include "dobby/dejavu_hook_diagnostics.h"
-
+ 
  Trampoline *GenerateNearTrampolineBuffer(addr_t src, addr_t dst);
 +Trampoline *GenerateSafeNearTrampolineBuffer(addr_t src, addr_t dst);
 +bool PublishSafeNearTrampoline(Trampoline *trampoline);
 +void ReleaseSafeNearTrampoline(Trampoline *trampoline);
  Trampoline *GenerateNormalTrampolineBuffer(addr_t from, addr_t to);
-
+ 
  struct InterceptRouting {
 @@ -15,6 +19,7 @@
    Trampoline *trampoline = 0;
    Trampoline *near_trampoline = 0;
    int error = 0;
 +  bool require_atomic_patch = false;
-
+ 
    explicit InterceptRouting(Interceptor::Entry *entry) : entry(entry) {
    }
-@@ -25,9 +30,21 @@
+@@ -25,11 +30,23 @@
        delete trampoline;
      }
      if (near_trampoline) {
@@ -541,17 +664,19 @@
        // TODO: free code block
        delete near_trampoline;
      }
-+  }
-+
+   }
+ 
 +  bool PublishPreparedCode() {
 +#if defined(TARGET_ARCH_ARM64)
 +    if (require_atomic_patch)
 +      return PublishSafeNearTrampoline(near_trampoline);
 +#endif
 +    return true;
-   }
-
++  }
++
    virtual void Prepare() {
+   }
+   virtual void DispatchRouting() {
 @@ -57,6 +74,12 @@
    virtual void Active() {
      __FUNC_CALL_TRACE__();
@@ -564,11 +689,11 @@
 +    entry->bytes_published = (ret == 0 || ret == -2);
      error |= (ret != 0);
    }
-
+ 
 @@ -72,6 +95,14 @@
        plugin->GenerateTrampolineBuffer(this, from, to);
      }
-
+ 
 +    if (require_atomic_patch) {
 +#if defined(TARGET_ARCH_ARM64)
 +      near_trampoline = GenerateSafeNearTrampolineBuffer(from, to);
@@ -587,7 +712,7 @@
 -    return true;
 +    return near_trampoline != nullptr || trampoline != nullptr;
    }
-
+ 
    void GenerateRelocatedCode() {
 @@ -87,6 +118,7 @@
      if (trampoline_addr() == 0) {
@@ -595,7 +720,7 @@
        error = 1;
 +      return;
      }
-
+ 
      auto code_addr = entry->addr;
 @@ -95,7 +127,10 @@
      auto origin = CodeMemBlock(code_addr, preferred_size);
@@ -613,17 +738,18 @@
 +++ b/source/InterceptRouting/NearBranchTrampoline/near_trampoline_arm64.cc
 @@ -7,6 +7,7 @@
  #include "core/codegen/codegen-arm64.h"
-
+ 
  #include "MemoryAllocator/NearMemoryAllocator.h"
 +#include "dobby/dejavu_hook_diagnostics.h"
  #include "InstructionRelocation/arm64/InstructionRelocationARM64.h"
  #include "InterceptRouting/RoutingPlugin.h"
-
-@@ -78,4 +79,149 @@
+ 
+@@ -76,6 +77,151 @@
+   DEBUG_LOG("[near trampoline] trampoline addr: %p(temp), %p(real), size: %d", tramp->addr(), src, tramp->size());
+   debug_hex_log_buffer((uint8_t *)tramp->addr(), tramp->size());
    return tramp;
- }
-
--#endif
++}
++
 +#undef _
 +
 +#if defined(__ANDROID__) || defined(__linux__)
@@ -767,10 +893,10 @@
 +    trampoline->forward_trampoline = nullptr;
 +  }
 +#endif
-+}
-+
-+#endif
---- /dev/null
+ }
+ 
+ #endif
+--- a/source/InterceptRouting/NearBranchTrampoline/safe_near_page_pool.h
 +++ b/source/InterceptRouting/NearBranchTrampoline/safe_near_page_pool.h
 @@ -0,0 +1,95 @@
 +#pragma once
@@ -872,32 +998,32 @@
 +++ b/source/Interceptor.h
 @@ -1,6 +1,7 @@
  #pragma once
-
+ 
  #include "dobby/common.h"
 +#include "dobby/dejavu_hook_mutation.h"
  #include "MemoryAllocator/MemoryAllocator.h"
-
+ 
  #include "TrampolineBridge/Trampoline/Trampoline.h"
 @@ -28,12 +29,15 @@
      InterceptRouting *routing;
-
+ 
      uint8_t *origin_code_ = 0;
 +    bool bytes_published = false;
-
+ 
      Entry(addr_t addr) {
        this->addr = addr;
      }
-
+ 
      ~Entry() {
 +      if (origin_code_)
 +        operator delete(origin_code_);
      }
-
+ 
      void backup_orig_code() {
 @@ -44,11 +48,13 @@
        memcpy(origin_code_, orig, tramp_size);
      }
-
+ 
 -    void restore_orig_code() {
 +    bool restore_orig_code() {
        __FUNC_CALL_TRACE__();
@@ -908,45 +1034,96 @@
        origin_code_ = nullptr;
 +      return true;
      }
-
+ 
      void feature_set_arm_thumb(bool thumb) {
 @@ -93,6 +99,7 @@
    }
  };
-
+ 
 +inline std::recursive_mutex gInterceptorMutex;
  inline static Interceptor gInterceptor;
-
+ 
  inline Interceptor *Interceptor::Shared() {
 --- a/source/MemoryAllocator/AssemblerCodeBuilder.h
 +++ b/source/MemoryAllocator/AssemblerCodeBuilder.h
 @@ -33,7 +33,8 @@
        assembler->set_fixed_addr(fixed_addr);
      }
-
+ 
 -    DobbyCodePatch((void *)fixed_addr, code_buffer->data(), code_buffer->size());
 +    if (DobbyCodePatch((void *)fixed_addr, code_buffer->data(), code_buffer->size()) != 0)
 +      return MemBlock{};
-
+ 
      return MemBlock(fixed_addr, code_buffer->size());
    }
 --- a/source/PlatformUtil/ProcessRuntime.h
 +++ b/source/PlatformUtil/ProcessRuntime.h
 @@ -4,7 +4,7 @@
  #include "PlatformUnifiedInterface/platform.h"
-
+ 
  struct RuntimeModule {
 -  void *base;
 +  union { void *base; void *load_address; };
    char path[1024];
  };
-
+ 
+--- a/source/TrampolineBridge/ClosureTrampolineBridge/arm64/ClosureTrampolineARM64.cc
++++ b/source/TrampolineBridge/ClosureTrampolineBridge/arm64/ClosureTrampolineARM64.cc
+@@ -33,7 +33,10 @@
+   *(addr_t *)(tramp_buf + closure_tramp_off) = (addr_t)closure_tramp;
+   *(addr_t *)(tramp_buf + closure_bridge_addr_off) = (addr_t)closure_bridge_addr;
+   auto tramp_block = gMemoryAllocator.allocExecBlock(tramp_size);
+-  DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size);
++  if (!tramp_block.addr() || DobbyCodePatch((void *)tramp_block.addr(), tramp_buf, tramp_size) != 0) {
++    delete closure_tramp;
++    return nullptr;
++  }
+ #else
+   TurboAssembler turbo_assembler_;
+ #define _ turbo_assembler_. // NOLINT: clang-tidy
 --- a/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm
 +++ b/source/TrampolineBridge/ClosureTrampolineBridge/arm64/closure_bridge_arm64.asm
-@@ -50,8 +50,13 @@
+@@ -10,8 +10,20 @@
+ 
+ .globl cdecl(closure_bridge_asm)
+ cdecl(closure_bridge_asm):
+-// alloc stack, save {q0 - q7}
+-sub sp, sp, #(8 * 16)
++// alloc stack, save {q0 - q31}
++sub sp, sp, #(32 * 16)
++stp q30, q31, [sp, #(30 * 16)]
++stp q28, q29, [sp, #(28 * 16)]
++stp q26, q27, [sp, #(26 * 16)]
++stp q24, q25, [sp, #(24 * 16)]
++stp q22, q23, [sp, #(22 * 16)]
++stp q20, q21, [sp, #(20 * 16)]
++stp q18, q19, [sp, #(18 * 16)]
++stp q16, q17, [sp, #(16 * 16)]
++stp q14, q15, [sp, #(14 * 16)]
++stp q12, q13, [sp, #(12 * 16)]
++stp q10, q11, [sp, #(10 * 16)]
++stp q8, q9, [sp, #(8 * 16)]
+ stp q6, q7, [sp, #(6 * 16)]
+ stp q4, q5, [sp, #(4 * 16)]
+ stp q2, q3, [sp, #(2 * 16)]
+@@ -41,20 +53,29 @@
+ 
+ // calc original sp
+ add TMP_REG_0, sp, #(2 * 8) // closure trampoline reserved
+-add TMP_REG_0, TMP_REG_0, #(2 *8 + 30 * 8 + 8 * 16) // x0, x1-x30, q0-q7 reserved
++add TMP_REG_0, TMP_REG_0, #(2 * 8 + 30 * 8 + 32 * 16) // x0, x1-x30, q0-q31 reserved
+ 
+-// alloc stack, save original sp
++// alloc stack, save nzcv (dmmpy_0) and original sp
+ sub sp, sp, #(2 * 8)
+ str TMP_REG_0, [sp, #(1 * 8)]
++mrs TMP_REG_0, nzcv
++str TMP_REG_0, [sp, #(0 * 8)]
+ 
  // call convention: x0 = register context, x1 = interceptor entry
  mov x0, sp
- ldr x1, [sp, #(2 * 8 + 2 * 8 + 30 * 8 + 8 * 16)]
+-ldr x1, [sp, #(2 * 8 + 2 * 8 + 30 * 8 + 8 * 16)]
++ldr x1, [sp, #(2 * 8 + 2 * 8 + 30 * 8 + 32 * 16)]
 +#if defined(__APPLE__)
  adrp TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGE
  add TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF
@@ -955,91 +1132,52 @@
 +add TMP_REG_0, TMP_REG_0, :lo12:cdecl(common_closure_bridge_handler)
 +#endif
  blr TMP_REG_0
-
- // restore stack, saved original sp
+ 
+-// restore stack, saved original sp
++// restore nzcv and stack, saved original sp
++ldr TMP_REG_0, [sp, #(0 * 8)]
++msr nzcv, TMP_REG_0
+ add sp, sp, #(2 * 8)
+ 
+ // restore stack, saved {0}
+@@ -79,12 +100,24 @@
+ ldp x29, x30, [sp, #(28 * 8)]
+ add sp, sp, #(30 * 8)
+ 
+-// restore stack, saved {q0 - q7}
++// restore stack, saved {q0 - q31}
+ ldp q0, q1, [sp, #(0 * 16)]
+ ldp q2, q3, [sp, #(2 * 16)]
+ ldp q4, q5, [sp, #(4 * 16)]
+ ldp q6, q7, [sp, #(6 * 16)]
+-add sp, sp, #(8 * 16)
++ldp q8, q9, [sp, #(8 * 16)]
++ldp q10, q11, [sp, #(10 * 16)]
++ldp q12, q13, [sp, #(12 * 16)]
++ldp q14, q15, [sp, #(14 * 16)]
++ldp q16, q17, [sp, #(16 * 16)]
++ldp q18, q19, [sp, #(18 * 16)]
++ldp q20, q21, [sp, #(20 * 16)]
++ldp q22, q23, [sp, #(22 * 16)]
++ldp q24, q25, [sp, #(24 * 16)]
++ldp q26, q27, [sp, #(26 * 16)]
++ldp q28, q29, [sp, #(28 * 16)]
++ldp q30, q31, [sp, #(30 * 16)]
++add sp, sp, #(32 * 16)
+ 
+ ret
+ 
 --- a/source/TrampolineBridge/Trampoline/Trampoline.h
 +++ b/source/TrampolineBridge/Trampoline/Trampoline.h
 @@ -22,6 +22,7 @@
    CodeMemBlock buffer;
-
+ 
    Trampoline *forward_trampoline;
 +  addr_t strict_near_slot = 0; // private, zero for every compatibility trampoline
-
+ 
    Trampoline() : type(0), buffer() {
    }
---- a/source/dobby.cpp
-+++ b/source/dobby.cpp
-@@ -1,5 +1,6 @@
- #include "dobby.h"
- #include "dobby/common.h"
-+#include "dobby/dejavu_hook_diagnostics.h"
- #include "Interceptor.h"
- #include "InterceptRouting/InlineHookRouting.h"
- #include "InterceptRouting/InstrumentRouting.h"
-@@ -8,6 +9,21 @@
- #include "MemoryAllocator/NearMemoryAllocator.h"
- #include <stdint.h>
-
-+namespace dejavu_dobby {
-+namespace {
-+thread_local const char *last_hook_failure_stage = nullptr;
-+}
-+void ResetHookFailureStage() {
-+  last_hook_failure_stage = nullptr;
-+}
-+void SetHookFailureStage(const char *stage) {
-+  last_hook_failure_stage = stage;
-+}
-+const char *LastHookFailureStage() {
-+  return last_hook_failure_stage;
-+}
-+} // namespace dejavu_dobby
-+
- __attribute__((constructor)) static void ctor() {
-   DEBUG_LOG("================================");
-   DEBUG_LOG("Dobby");
-@@ -15,7 +31,20 @@
-   DEBUG_LOG("================================");
- }
-
-+PUBLIC int DobbyIsHooked(void *address) {
-+  std::lock_guard<std::recursive_mutex> mutation_lock(gInterceptorMutex);
-+  if (!address)
-+    return 0;
-+  features::arm_thumb_fix_addr(address);
-+  features::apple::arm64e_pac_strip(address);
-+  auto entry = gInterceptor.find((addr_t)address);
-+  return entry && entry->bytes_published ? 1 : 0;
-+}
-+
- PUBLIC int DobbyDestroy(void *address) {
-+  dejavu_dobby::HookMutationScope mutation(gInterceptorMutex);
-+  if (!mutation.entered())
-+    return dejavu_dobby::kHookMutationReentrant;
-   __FUNC_CALL_TRACE__();
-   if (!address) {
-     ERROR_LOG("address is 0x0");
-@@ -27,8 +56,9 @@
-
-   auto entry = gInterceptor.find((addr_t)address);
-   if (entry) {
-+    if (!entry->restore_orig_code())
-+      return -1;
-     gInterceptor.remove((addr_t)address);
--    entry->restore_orig_code();
-     // FIXME: delete entry safely
-     // delete entry;
-     return 0;
-@@ -45,6 +75,8 @@
- PUBLIC uintptr_t placeholder() {
-   uintptr_t x = 0;
-   x += (uintptr_t)&DobbyHook;
-+  x += (uintptr_t)&DobbyHookWithPrepare;
-+  x += (uintptr_t)&DobbyIsHooked;
-   x += (uintptr_t)&DobbyInstrument;
-   x += (uintptr_t)&dobby_set_near_trampoline;
-   x += (uintptr_t)&common_closure_bridge_handler;
---- /dev/null
+--- a/source/dobby/dejavu_hook_diagnostics.h
 +++ b/source/dobby/dejavu_hook_diagnostics.h
 @@ -0,0 +1,9 @@
 +#pragma once
@@ -1051,7 +1189,7 @@
 +void SetHookFailureStage(const char *stage);
 +const char *LastHookFailureStage();
 +} // namespace dejavu_dobby
---- /dev/null
+--- a/source/dobby/dejavu_hook_mutation.h
 +++ b/source/dobby/dejavu_hook_mutation.h
 @@ -0,0 +1,30 @@
 +#pragma once
@@ -1084,3 +1222,77 @@
 +  bool entered_ = false;
 +};
 +} // namespace dejavu_dobby
+--- a/source/dobby.cpp
++++ b/source/dobby.cpp
+@@ -1,5 +1,6 @@
+ #include "dobby.h"
+ #include "dobby/common.h"
++#include "dobby/dejavu_hook_diagnostics.h"
+ #include "Interceptor.h"
+ #include "InterceptRouting/InlineHookRouting.h"
+ #include "InterceptRouting/InstrumentRouting.h"
+@@ -8,6 +9,21 @@
+ #include "MemoryAllocator/NearMemoryAllocator.h"
+ #include <stdint.h>
+ 
++namespace dejavu_dobby {
++namespace {
++thread_local const char *last_hook_failure_stage = nullptr;
++}
++void ResetHookFailureStage() {
++  last_hook_failure_stage = nullptr;
++}
++void SetHookFailureStage(const char *stage) {
++  last_hook_failure_stage = stage;
++}
++const char *LastHookFailureStage() {
++  return last_hook_failure_stage;
++}
++} // namespace dejavu_dobby
++
+ __attribute__((constructor)) static void ctor() {
+   DEBUG_LOG("================================");
+   DEBUG_LOG("Dobby");
+@@ -15,7 +31,20 @@
+   DEBUG_LOG("================================");
+ }
+ 
++PUBLIC int DobbyIsHooked(void *address) {
++  std::lock_guard<std::recursive_mutex> mutation_lock(gInterceptorMutex);
++  if (!address)
++    return 0;
++  features::arm_thumb_fix_addr(address);
++  features::apple::arm64e_pac_strip(address);
++  auto entry = gInterceptor.find((addr_t)address);
++  return entry && entry->bytes_published ? 1 : 0;
++}
++
+ PUBLIC int DobbyDestroy(void *address) {
++  dejavu_dobby::HookMutationScope mutation(gInterceptorMutex);
++  if (!mutation.entered())
++    return dejavu_dobby::kHookMutationReentrant;
+   __FUNC_CALL_TRACE__();
+   if (!address) {
+     ERROR_LOG("address is 0x0");
+@@ -27,8 +56,9 @@
+ 
+   auto entry = gInterceptor.find((addr_t)address);
+   if (entry) {
++    if (!entry->restore_orig_code())
++      return -1;
+     gInterceptor.remove((addr_t)address);
+-    entry->restore_orig_code();
+     // FIXME: delete entry safely
+     // delete entry;
+     return 0;
+@@ -45,7 +75,10 @@
+ PUBLIC uintptr_t placeholder() {
+   uintptr_t x = 0;
+   x += (uintptr_t)&DobbyHook;
++  x += (uintptr_t)&DobbyHookWithPrepare;
++  x += (uintptr_t)&DobbyIsHooked;
+   x += (uintptr_t)&DobbyInstrument;
++  x += (uintptr_t)&DobbyInstrumentWithPrepare;
+   x += (uintptr_t)&dobby_set_near_trampoline;
+   x += (uintptr_t)&common_closure_bridge_handler;
+   x += (uintptr_t)&dobby_register_alloc_near_code_callback;

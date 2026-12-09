@@ -29,15 +29,44 @@ namespace {
 
 constexpr char kLogTag[] = "DejavuNative";
 constexpr char kNativeTargetSymbol[] = "dejavu_native_target";
+constexpr char kNativeInstrumentSymbol[] = "dejavu_native_instrument";
 constexpr char kNativePreamble[] = R"DEJAVU_NATIVE(
 extern void *dejavu_native_original_by_id(unsigned long long id);
 extern void dejavu_native_hit_by_id(unsigned long long id);
 extern void dejavu_native_log(const char *message);
+extern int dejavu_native_in_hook(void);
 extern void *dejavu_native_original_context(unsigned long long context);
 extern void dejavu_native_hit_context(unsigned long long context);
 #define dejavu_native_original() dejavu_native_original_context(DEJAVU_NATIVE_CONTEXT)
 #define dejavu_native_hit() dejavu_native_hit_context(DEJAVU_NATIVE_CONTEXT)
 )DEJAVU_NATIVE";
+
+constexpr char kNativeInstrumentPreamble[] = R"DEJAVU_INST(
+typedef union dejavu_fp_reg {
+    unsigned char bytes[16];
+    unsigned long long u64[2];
+    double d[2];
+    float f[4];
+} dejavu_fp_reg;
+typedef struct dejavu_reg_ctx {
+    unsigned long long x[29];
+    unsigned long long fp;
+    unsigned long long lr;
+    unsigned long long sp;
+    unsigned long long nzcv;
+    unsigned long long pc;
+    dejavu_fp_reg q[32];
+} dejavu_reg_ctx;
+extern void dejavu_native_hit_by_id(unsigned long long id);
+extern void dejavu_native_log(const char *message);
+extern int dejavu_native_in_hook(void);
+extern void dejavu_native_hit_context(unsigned long long context);
+#define dejavu_native_hit() dejavu_native_hit_context(DEJAVU_NATIVE_CONTEXT)
+)DEJAVU_INST";
+
+static_assert(sizeof(DejavuFpReg) == 16, "DejavuFpReg must be 16 bytes");
+static_assert(offsetof(DejavuRegCtx, q) == 272, "DejavuRegCtx::q offset must match TinyCC ABI");
+static_assert(sizeof(DejavuRegCtx) == 784, "DejavuRegCtx size must match TinyCC ABI");
 
 constexpr char kNativeCallPreamble[] = R"DEJAVU_CALL_API(
 extern long long dejavu_native_call_argument(unsigned int index);
@@ -260,6 +289,11 @@ struct NativeCallContext {
 };
 
 thread_local NativeCallContext *tls_call_context = nullptr;
+thread_local bool tls_in_instrument_hook = false;
+
+void dobby_instrument_trampoline(void *address, DobbyRegisterContext *ctx) {
+    NativeHookManager::dispatch_instrument(address, ctx);
+}
 
 const NativeCallArgument *current_argument(unsigned int index) {
     NativeCallContext *context = tls_call_context;
@@ -287,6 +321,7 @@ extern "C" void dejavu_native_hit_by_id(unsigned long long id);
 extern "C" void *dejavu_native_original_context(unsigned long long context);
 extern "C" void dejavu_native_hit_context(unsigned long long context);
 extern "C" void dejavu_native_log(const char *message);
+extern "C" int dejavu_native_in_hook(void);
 extern "C" long long dejavu_native_call_argument(unsigned int index);
 extern "C" long long dejavu_native_call_argument_int(unsigned int index);
 extern "C" double dejavu_native_call_argument_double(unsigned int index);
@@ -322,6 +357,7 @@ bool NativeHookManager::initialize(DejavuRuntime *runtime, dejavu_engine *engine
          reinterpret_cast<const void *>(dejavu_native_original_context)},
         {"dejavu_native_hit_context", reinterpret_cast<const void *>(dejavu_native_hit_context)},
         {"dejavu_native_log", reinterpret_cast<const void *>(dejavu_native_log)},
+        {"dejavu_native_in_hook", reinterpret_cast<const void *>(dejavu_native_in_hook)},
         {"dejavu_native_call_argument",
          reinterpret_cast<const void *>(dejavu_native_call_argument)},
         {"dejavu_native_call_argument_int",
@@ -366,6 +402,8 @@ bool NativeHookManager::register_lua(dejavu_control_session *session, std::strin
         {"install_file", NativeHookManager::lua_install_file},
         {"install_address", NativeHookManager::lua_install_address},
         {"install_address_file", NativeHookManager::lua_install_address_file},
+        {"instrument", NativeHookManager::lua_instrument},
+        {"instrument_file", NativeHookManager::lua_instrument_file},
         {"call_file", NativeHookManager::lua_call_file},
     };
     char runtime_error[512];
@@ -385,6 +423,9 @@ void NativeHookManager::publish_original(void *original, size_t patch_size, void
     (void)patch_size; // The native backend rejects anything except an aligned 4-byte branch.
     auto *record = static_cast<Record *>(context);
     record->original.store(original, std::memory_order_release);
+    if (record->is_instrument) {
+        record->instrument_enabled.store(true, std::memory_order_release);
+    }
     if (!record->exposed.exchange(true, std::memory_order_acq_rel)) {
         Record *head = callback_records_.load(std::memory_order_acquire);
         do {
@@ -392,6 +433,68 @@ void NativeHookManager::publish_original(void *original, size_t patch_size, void
         } while (!callback_records_.compare_exchange_weak(head, record, std::memory_order_release,
                                                           std::memory_order_acquire));
     }
+}
+
+void NativeHookManager::dispatch_instrument(void *address, void *raw_ctx) {
+    if (raw_ctx == nullptr || tls_in_instrument_hook) {
+        return;
+    }
+    Record *matched = nullptr;
+    for (Record *record = callback_records_.load(std::memory_order_acquire); record != nullptr;
+         record = record->callback_next) {
+        if (record->target == address && record->instrument_callback != nullptr &&
+            record->instrument_enabled.load(std::memory_order_acquire)) {
+            matched = record;
+            break;
+        }
+    }
+    if (matched == nullptr) {
+        return;
+    }
+    struct ReentrancyGuard {
+        bool previous;
+        ReentrancyGuard() : previous(tls_in_instrument_hook) {
+            tls_in_instrument_hook = true;
+        }
+        ~ReentrancyGuard() {
+            tls_in_instrument_hook = previous;
+        }
+    } guard;
+    auto *ctx = static_cast<DobbyRegisterContext *>(raw_ctx);
+    DejavuRegCtx user_ctx = {};
+    user_ctx.pc = reinterpret_cast<uintptr_t>(address);
+#if defined(__arm64__) || defined(__aarch64__) || defined(DEJAVU_DOBBY_ARM64_CTX)
+    for (int i = 0; i < 29; ++i) {
+        user_ctx.x[i] = ctx->general.x[i];
+    }
+    user_ctx.fp = ctx->fp;
+    user_ctx.sp = ctx->sp;
+    // closure_trampoline_arm64.asm stores original x30 (LR) at [orig_sp - 8] before blr.
+    uint64_t *saved_lr_slot =
+        ctx->sp >= 8 ? reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(ctx->sp - 8)) : nullptr;
+    user_ctx.lr = saved_lr_slot != nullptr ? *saved_lr_slot : ctx->lr;
+    user_ctx.nzcv = ctx->dmmpy_0;
+    static_assert(sizeof(user_ctx.q) == sizeof(ctx->floating.q));
+    std::memcpy(user_ctx.q, ctx->floating.q, sizeof(user_ctx.q));
+
+    matched->instrument_callback(&user_ctx);
+
+    for (int i = 0; i < 29; ++i) {
+        if (i == ARM64_TMP_REG_NDX_0) {
+            continue;
+        }
+        ctx->general.x[i] = user_ctx.x[i];
+    }
+    ctx->fp = user_ctx.fp;
+    if (saved_lr_slot != nullptr) {
+        *saved_lr_slot = user_ctx.lr;
+    }
+    ctx->dmmpy_0 = user_ctx.nzcv;
+    std::memcpy(ctx->floating.q, user_ctx.q, sizeof(user_ctx.q));
+#else
+    (void)ctx;
+    matched->instrument_callback(&user_ctx);
+#endif
 }
 
 void NativeHookManager::release_unexposed(Record *record) {
@@ -472,6 +575,45 @@ bool NativeHookManager::install_address(uintptr_t address, const std::string &so
     return install_resolved(std::move(owned), source, id, error);
 }
 
+bool NativeHookManager::instrument_address(uintptr_t address, const std::string &source,
+                                           unsigned long long *id, std::string *error) {
+    std::lock_guard<std::mutex> operation(operations_mutex_);
+    if (runtime_ == nullptr || engine_ == nullptr) {
+        *error = "native hook manager is not initialized";
+        return false;
+    }
+    if (address == 0 || address % 4 != 0 || source.empty()) {
+        *error = "native.instrument expects a nonzero four-byte-aligned address and C source";
+        return false;
+    }
+    void *target = reinterpret_cast<void *>(address);
+    int protection = 0;
+    if (query_protection(target, &protection, error) != 0)
+        return false;
+    if ((protection & PROT_EXEC) == 0) {
+        *error = "target address is not executable";
+        return false;
+    }
+    auto owned = std::make_unique<Record>();
+    owned->id = next_id_.fetch_add(1, std::memory_order_relaxed);
+    owned->is_instrument = true;
+    owned->target = target;
+    char text[32];
+    std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
+    owned->symbol_name = text;
+    owned->module_name = "<address>";
+    Dl_info information{};
+    if (dladdr(target, &information) != 0 && information.dli_fname != nullptr) {
+        owned->module_name = information.dli_fname;
+        owned->module_handle = dlopen(information.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    }
+    owned->caller_owned_target = owned->module_handle == nullptr;
+    if (owned->caller_owned_target)
+        LOGD("native instrument target=%p module reference unavailable; lifetime=caller-owned",
+             target);
+    return install_resolved(std::move(owned), source, id, error);
+}
+
 bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const std::string &source,
                                          unsigned long long *id, std::string *error) {
     Record *record = owned.get();
@@ -487,9 +629,10 @@ bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const st
     char context_address[48];
     std::snprintf(context_address, sizeof(context_address), "0x%llxULL",
                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record)));
-    std::string full_source = "#define DEJAVU_NATIVE_HOOK_ID " + std::to_string(record->id) +
-                              "ULL\n#define DEJAVU_NATIVE_CONTEXT " + context_address + "\n" +
-                              kNativePreamble + source;
+    std::string full_source =
+        "#define DEJAVU_NATIVE_HOOK_ID " + std::to_string(record->id) +
+        "ULL\n#define DEJAVU_NATIVE_CONTEXT " + context_address + "\n" +
+        (record->is_instrument ? kNativeInstrumentPreamble : kNativePreamble) + source;
     char compile_error[1024] = {};
     const int compile_status = runtime_->engine_compile(
         engine_, full_source.c_str(), &record->module, compile_error, sizeof(compile_error));
@@ -498,11 +641,21 @@ bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const st
         release_unexposed(record);
         return false;
     }
-    void *replacement = runtime_->module_symbol(record->module, kNativeTargetSymbol);
+    const char *entry_symbol =
+        record->is_instrument ? kNativeInstrumentSymbol : kNativeTargetSymbol;
+    void *replacement = runtime_->module_symbol(record->module, entry_symbol);
     if (replacement == nullptr) {
-        *error = "C source must define dejavu_native_target with the target signature";
+        *error = record->is_instrument
+                     ? "C source must define dejavu_native_instrument(dejavu_reg_ctx *ctx)"
+                     : "C source must define dejavu_native_target with the target signature";
         release_unexposed(record);
         return false;
+    }
+    if (record->is_instrument) {
+        DejavuInstrumentCallback callback = nullptr;
+        static_assert(sizeof(callback) == sizeof(replacement));
+        std::memcpy(&callback, &replacement, sizeof(callback));
+        record->instrument_callback = callback;
     }
     const unsigned long long hook_id = record->id;
     {
@@ -521,15 +674,21 @@ bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const st
         return false;
     }
     const int hook_status =
-        DobbyHookWithPrepare(record->target, replacement, publish_original, record);
+        record->is_instrument
+            ? DobbyInstrumentWithPrepare(record->target, dobby_instrument_trampoline,
+                                         publish_original, record)
+            : DobbyHookWithPrepare(record->target, replacement, publish_original, record);
     // Read the installing thread's diagnosis before protection restoration can
     // invoke any other backend operation. Dobby owns the static stage strings.
     const bool mutation_rejected = hook_status == dejavu_dobby::kHookMutationReentrant;
     const char *hook_failure_stage =
         hook_status != 0 && !mutation_rejected ? dejavu_dobby::LastHookFailureStage() : nullptr;
-    record->active.store(record->exposed.load(std::memory_order_acquire) &&
-                             DobbyIsHooked(record->target) != 0,
-                         std::memory_order_release);
+    const bool is_active =
+        record->exposed.load(std::memory_order_acquire) && DobbyIsHooked(record->target) != 0;
+    record->active.store(is_active, std::memory_order_release);
+    if (record->is_instrument && !is_active) {
+        record->instrument_enabled.store(false, std::memory_order_release);
+    }
     std::string restore_error;
     const bool restored = permissions.restore(&restore_error);
     if (hook_status != 0 || !restored) {
@@ -538,8 +697,10 @@ bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const st
         release_unexposed(record);
         *error = "native hook " + std::to_string(hook_id) + ": ";
         if (hook_status != 0) {
-            *error += mutation_rejected ? "reentrant native hook mutation rejected with status "
-                                        : "DobbyHook failed with status ";
+            *error += mutation_rejected
+                          ? "reentrant native hook mutation rejected with status "
+                          : (record->is_instrument ? "DobbyInstrument failed with status "
+                                                   : "DobbyHook failed with status ");
             *error += std::to_string(hook_status);
             if (hook_failure_stage != nullptr)
                 *error += std::string(" (stage=") + hook_failure_stage + ")";
@@ -552,8 +713,9 @@ bool NativeHookManager::install_resolved(std::unique_ptr<Record> owned, const st
                 "; hook remains installed; retry native.uninstall(" + std::to_string(hook_id) + ")";
         return false;
     }
-    LOGD("native hook %llu installed: %s!%s target=%p original=%p", hook_id,
-         record->module_name.c_str(), record->symbol_name.c_str(), record->target,
+    LOGD("native %s %llu installed: %s!%s target=%p original=%p",
+         record->is_instrument ? "instrument" : "hook", hook_id, record->module_name.c_str(),
+         record->symbol_name.c_str(), record->target,
          record->original.load(std::memory_order_acquire));
     return true;
 }
@@ -590,7 +752,11 @@ bool NativeHookManager::uninstall_locked(unsigned long long id, std::string *err
     int status = 0;
     if (record->active.load(std::memory_order_acquire)) {
         status = DobbyDestroy(record->target);
-        record->active.store(DobbyIsHooked(record->target) != 0, std::memory_order_release);
+        const bool still_active = DobbyIsHooked(record->target) != 0;
+        record->active.store(still_active, std::memory_order_release);
+        if (record->is_instrument && !still_active) {
+            record->instrument_enabled.store(false, std::memory_order_release);
+        }
     }
     std::string restore_error;
     const bool restored = permissions.restore(&restore_error);
@@ -655,6 +821,8 @@ std::string NativeHookManager::list() const {
         output += record->symbol_name;
         output += " hits=";
         output += std::to_string(record->hits.load(std::memory_order_relaxed));
+        if (record->is_instrument)
+            output += " kind=instrument";
         if (record->caller_owned_target)
             output += " lifetime=caller-owned";
     }
@@ -812,6 +980,10 @@ void NativeHookManager::log_message(const char *message) {
     __android_log_write(ANDROID_LOG_INFO, kLogTag, message != nullptr ? message : "(null)");
 }
 
+int NativeHookManager::in_hook() {
+    return tls_in_instrument_hook ? 1 : 0;
+}
+
 long long NativeHookManager::call_argument(unsigned int index) {
     const NativeCallArgument *argument = current_argument(index);
     if (argument == nullptr) {
@@ -931,6 +1103,10 @@ extern "C" void dejavu_native_log(const char *message) {
     NativeHookManager::log_message(message);
 }
 
+extern "C" int dejavu_native_in_hook(void) {
+    return NativeHookManager::in_hook();
+}
+
 extern "C" long long dejavu_native_call_argument(unsigned int index) {
     return NativeHookManager::call_argument(index);
 }
@@ -1025,6 +1201,49 @@ int NativeHookManager::lua_install_address_file(dejavu_control_session *, void *
                                                 char *error, size_t error_size) {
     return lua_install_address_impl(true, context, arguments, argument_count, result, error,
                                     error_size);
+}
+
+int NativeHookManager::lua_instrument_impl(bool from_file, void *context,
+                                           const dejavu_value *arguments, size_t argument_count,
+                                           dejavu_value *result, char *error, size_t error_size) {
+    auto *manager = static_cast<NativeHookManager *>(context);
+    uintptr_t address = 0;
+    if (manager == nullptr || argument_count != 2 || !address_value(arguments[0], &address) ||
+        arguments[1].type != DEJAVU_VALUE_STRING) {
+        copy_error(error, error_size,
+                   from_file ? "native.instrument_file expects a positive integer/0xHEX address "
+                               "and device C source path"
+                             : "native.instrument expects a positive integer/0xHEX address and C "
+                               "source");
+        return DEJAVU_ERROR_INVALID_ARGUMENT;
+    }
+    std::string source = value_string(arguments[1]);
+    std::string detail;
+    if (from_file && !read_source_file(value_string(arguments[1]), &source, &detail)) {
+        copy_error(error, error_size, detail);
+        return DEJAVU_ERROR_INVALID_ARGUMENT;
+    }
+    unsigned long long id = 0;
+    if (!manager->instrument_address(address, source, &id, &detail)) {
+        copy_error(error, error_size, detail);
+        return DEJAVU_ERROR_LUA_EXECUTE;
+    }
+    result->type = DEJAVU_VALUE_INTEGER;
+    result->integer_value = static_cast<long long>(id);
+    return DEJAVU_OK;
+}
+
+int NativeHookManager::lua_instrument(dejavu_control_session *, void *context,
+                                      const dejavu_value *arguments, size_t argument_count,
+                                      dejavu_value *result, char *error, size_t error_size) {
+    return lua_instrument_impl(false, context, arguments, argument_count, result, error,
+                               error_size);
+}
+
+int NativeHookManager::lua_instrument_file(dejavu_control_session *, void *context,
+                                           const dejavu_value *arguments, size_t argument_count,
+                                           dejavu_value *result, char *error, size_t error_size) {
+    return lua_instrument_impl(true, context, arguments, argument_count, result, error, error_size);
 }
 
 int NativeHookManager::lua_uninstall(dejavu_control_session *, void *context,

@@ -11,6 +11,7 @@ The API is available from the persistent Lua control session (CLI, REPL,
 ```lua
 local id = native.install(module, symbol, c_source)  -- returns positive id
 local address_id = native.install_address(address, c_source)
+local inst_id = native.instrument(address, c_source) -- mid-function-safe
 local text = native.list()
 local hits = native.stats(id)
 native.uninstall(id)
@@ -36,6 +37,7 @@ The device-side TinyCC preamble provides:
 void *dejavu_native_original(void);   /* trampoline to the original function */
 void dejavu_native_hit(void);         /* increment this hook's hit counter */
 void dejavu_native_log(const char *message);
+int dejavu_native_in_hook(void);      /* non-zero inside an instrument callback */
 ```
 
 Example: count calls to libc `read` while forwarding to the original:
@@ -100,9 +102,14 @@ native.uninstall(id2)
 
 Addresses are specific to the current process and mapping lifetime. Obtain them
 again after a process restart or module reload because of ASLR. A file offset
-is not a runtime address. The replacement must have the exact target signature.
-`native.stats`, `list`, `uninstall` and `clear` work with either installation
-entry point; hooking the same target twice is rejected across both APIs.
+is not a runtime address. `native.install_address` is a **function-entry**
+replacement hook: it invokes `dejavu_native_target` using the normal AAPCS64 C
+calling convention, so targeting an instruction in the middle of a function
+would clobber live caller registers, condition flags, or stack slots. For
+mid-function addresses, use `native.instrument` / `native.instrument_file`
+instead. `native.stats`, `list`, `uninstall` and `clear` work with all
+installation entry points; hooking the same target twice is rejected across all
+APIs.
 
 The caller must keep the target mapping and its loaded instance valid and
 unchanged during installation, while the hook is active, and until all entered
@@ -123,6 +130,76 @@ quiescence cannot be proven, retain the mapping until the process exits.
 The native plugin `DejavuHookInterface::install(void *target, ...)` already accepts
 addresses; its ABI is unchanged.
 
+## Mid-function instrumentation (`native.instrument`)
+
+`native.instrument(address, c_source)` and
+`native.instrument_file(address, device_path)` patch a single atomic 4-byte
+ARM64 branch at `address` (which may be a function entry or any mid-function
+instruction) and route execution through a full register save/restore bridge
+before executing the relocated original instruction.
+
+The C source must define `void dejavu_native_instrument(dejavu_reg_ctx *ctx)`:
+
+```c
+typedef union dejavu_fp_reg {
+    unsigned char bytes[16];
+    unsigned long long u64[2];
+    double d[2];
+    float f[4];
+} dejavu_fp_reg;
+
+typedef struct dejavu_reg_ctx {
+    unsigned long long x[29]; /* x0..x28 (x17 is read-only: Dobby branch scratch) */
+    unsigned long long fp;    /* x29 */
+    unsigned long long lr;    /* original x30 saved by closure trampoline */
+    unsigned long long sp;    /* original sp (read-only) */
+    unsigned long long nzcv;  /* ARM64 condition flags */
+    unsigned long long pc;    /* instrumented instruction address */
+    dejavu_fp_reg q[32];      /* full NEON/FP registers q0..q31 */
+} dejavu_reg_ctx;
+```
+
+Example: inspect `x0` and `nzcv` at a mid-function instruction without clobbering
+live state:
+
+```lua
+local inst_id = native.instrument("0x7abcdef104", [[
+void dejavu_native_instrument(dejavu_reg_ctx *ctx) {
+    dejavu_native_hit();
+    if (ctx->x[0] == 0) {
+        dejavu_native_log("hit mid-function with x0 == 0");
+    }
+}
+]])
+local hits = native.stats(inst_id)
+native.uninstall(inst_id)
+```
+
+CLI equivalents:
+
+```sh
+./dejavu native -p <pkg> instrument 0x7abcdef104 /path/to/inst.c
+./dejavu native -p <pkg> instrument-file 0x7abcdef104 /data/local/tmp/inst.c
+```
+
+### Mid-function & hot-function stability notes
+
+- **Preserved state**: the ARM64 closure bridge saves and restores `x0`–`x16`,
+  `x18`–`x28`, `fp` (`x29`), original `lr` (`x30`), `nzcv` flags, and all 32
+  SIMD/FP registers `q0`–`q31`.
+- **`x17` (`IP1`) caveat**: ARM64 near-branch forwarding and the Dobby
+  trampoline epilogue use `x17` as scratch. Writes to `ctx->x[17]` are ignored,
+  and instructions that hold a live value in `x17` across the patched PC should
+  not be instrumented directly (pick an adjacent instruction where `x17` is dead).
+- **Lock-free dispatch & reentrancy guard**: `native.instrument` dispatches
+  without acquiring any mutex and automatically suppresses reentrant callback
+  invocations on the same thread (exposing `dejavu_native_in_hook()`).
+- **Hot functions**: avoid unconditional `dejavu_native_log(...)` or blocking
+  calls inside high-frequency hot functions (such as allocators, tight loops, or
+  libc I/O used by the agent's own RPC thread). Filter by thread/register/rate
+  first or only call `dejavu_native_hit()`, otherwise logcat backpressure or
+  reentrant libc hooks can starve the agent control thread.
+
 ## File-based variants
 
 The Lua layer can read a C source file directly from the device instead of
@@ -131,6 +208,7 @@ passing the source string through the control channel:
 ```lua
 local id = native.install_file("libc.so", "read", "/data/.../hook.c")
 local address_id = native.install_address_file(address, "/data/.../hook.c")
+local inst_id = native.instrument_file(address, "/data/.../inst.c")
 local pid = native.call_file("libc.so", "__getpid", "/data/.../call.c")
 ```
 
@@ -139,23 +217,26 @@ CLI equivalents:
 ```sh
 ./dejavu native -p <pkg> install-file libc.so read /data/.../hook.c
 ./dejavu native -p <pkg> install-address-file 0x7abcdef000 /data/.../hook.c
+./dejavu native -p <pkg> instrument-file 0x7abcdef104 /data/.../inst.c
 ./dejavu native -p <pkg> call-file libc.so __getpid /data/.../call.c
 ```
 
 The file must be readable by the target process (app files dir is a good
 choice), regular, 1 MiB or smaller. The content still follows the same
-`dejavu_native_target` / `dejavu_native_call` contracts.
+`dejavu_native_target` / `dejavu_native_instrument` / `dejavu_native_call` contracts.
 
 ## Management
 
 | Call | Meaning |
 | --- | --- |
 | `native.install(...)` | resolve, compile, and install; returns a positive id |
-| `native.install_address(address, source)` | compile and install at an absolute runtime address |
+| `native.install_address(address, source)` | compile and install a function-entry hook at an absolute runtime address |
 | `native.install_address_file(address, path)` | use a device C source file for an address target |
-| `native.stats(id)` | number of replacement calls recorded so far |
-| `native.list()` | `id active\|uninstalled [protection-pending] module#symbol hits=N [lifetime=caller-owned]` lines |
-| `native.uninstall(id)` | restore the original entry and saved page permissions |
+| `native.instrument(address, source)` | install a mid-function-safe register instrumentation hook at an address |
+| `native.instrument_file(address, path)` | use a device C source file for mid-function instrumentation |
+| `native.stats(id)` | number of hook hits recorded so far |
+| `native.list()` | `id active\|uninstalled [protection-pending] module#symbol hits=N [kind=instrument] [lifetime=caller-owned]` lines |
+| `native.uninstall(id)` | restore the original instruction and saved page permissions |
 | `native.clear()` | uninstall all active native hooks; returns the count |
 
 Installed hooks stay active until uninstalled or the process dies. All calls

@@ -105,9 +105,14 @@ struct HookManager::Impl {
                     DejavuNativeHookCallback before, DejavuNativeHookCallback after, jobject loader,
                     HookManager::BootstrapCallback bootstrap_callback, void *bootstrap_context,
                     bool *hook_attempted, std::string *error);
+    bool deoptimize(JNIEnv *env, const std::string &class_name, const std::string &method_name,
+                    const std::string &signature, jobject loader, bool *deoptimized,
+                    std::string *error);
 
     static int lua_install(dejavu_control_session *, void *, const dejavu_value *, size_t,
                            dejavu_value *, char *, size_t);
+    static int lua_deoptimize(dejavu_control_session *, void *, const dejavu_value *, size_t,
+                              dejavu_value *, char *, size_t);
     static int lua_list(dejavu_control_session *, void *, const dejavu_value *, size_t,
                         dejavu_value *, char *, size_t);
     static int lua_remove(dejavu_control_session *, void *, const dejavu_value *, size_t,

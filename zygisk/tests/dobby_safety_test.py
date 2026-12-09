@@ -47,7 +47,11 @@ void TestSetDobbyStage(const char *stage) { dejavu_dobby::SetHookFailureStage(st
         publication.write_text((TESTS / 'dobby_publication_test.cpp').read_text() + '\n' +
                                function(original, 'PUBLIC int DobbyIsHooked(') + function(original, 'PUBLIC int DobbyDestroy('))
         instrument = (DOBBY / 'source/InterceptRouting/InstrumentRouting.h').read_text()
-        (temporary / 'dobby-instrument.h').write_text(function(instrument, 'PUBLIC inline int DobbyInstrument('))
+        (temporary / 'dobby-instrument.h').write_text(
+            function(instrument, 'static inline int DobbyInstrumentPreparedImpl(') +
+            function(instrument, 'PUBLIC inline int DobbyInstrument(') +
+            function(instrument, 'PUBLIC inline int DobbyInstrumentWithPrepare(')
+        )
         (temporary / 'dobby-lifecycle.h').write_text(function(original, 'PUBLIC int DobbyIsHooked(') +
                                                    function(original, 'PUBLIC int DobbyDestroy('))
         routing = (DOBBY / 'source/InterceptRouting/InterceptRouting.h').read_text()

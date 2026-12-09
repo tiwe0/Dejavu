@@ -156,7 +156,12 @@ class NativeAddressTest(unittest.TestCase):
         )
         with mock.patch.object(cli, "exec_inline") as inline, \
                 mock.patch.object(cli, "exec_lua_file") as script:
-            for action in ("install-address", "install-address-file"):
+            for action in (
+                "install-address",
+                "install-address-file",
+                "instrument",
+                "instrument-file",
+            ):
                 for address in invalid:
                     with self.subTest(action=action, address=address[:50]), \
                             mock.patch("sys.stderr", new_callable=io.StringIO):
@@ -183,6 +188,28 @@ class NativeAddressTest(unittest.TestCase):
             self.assertEqual(cli.command_native(args), 0)
         execute.assert_called_once_with(
             args, "example.app", 'return native.install_file("libc.so", "read", "/data/hook.c")',
+        )
+
+    def test_instrument_and_instrument_file_dispatch(self):
+        source = 'void dejavu_native_instrument(dejavu_reg_ctx *ctx) { dejavu_native_hit(); }'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inst.c"
+            path.write_text(source)
+            args = self.parse("instrument", "0x70001004", str(path))
+            with mock.patch.object(cli, "exec_lua_file", return_value=31) as execute:
+                self.assertEqual(cli.command_native(args), 31)
+            execute.assert_called_once_with(
+                args, "example.app",
+                f'local source = [[\n{source}\n]]\n'
+                'local id = native.instrument("0x70001004", source)\n'
+                'return id\n',
+            )
+        file_args = self.parse("instrument-file", "0x70001008", "/data/local/tmp/inst.c")
+        with mock.patch.object(cli, "exec_inline", return_value=32) as execute:
+            self.assertEqual(cli.command_native(file_args), 32)
+        execute.assert_called_once_with(
+            file_args, "example.app",
+            'return native.instrument_file("0x70001008", "/data/local/tmp/inst.c")',
         )
 
 

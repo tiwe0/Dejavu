@@ -348,6 +348,84 @@ HookManager::Impl::Record *HookManager::Impl::install(
     return installed;
 }
 
+bool HookManager::Impl::deoptimize(JNIEnv *env, const std::string &class_name,
+                                   const std::string &method_name, const std::string &signature,
+                                   jobject loader, bool *deoptimized, std::string *error) {
+    if (deoptimized != nullptr) {
+        *deoptimized = false;
+    }
+    if (env == nullptr) {
+        set_error(error, "hook thread is not attached to ART");
+        return false;
+    }
+    if (backend == nullptr || backend->deoptimize == nullptr) {
+        set_error(error, "LSPlant deoptimize backend is unavailable");
+        return false;
+    }
+    jobject loaded_class = nullptr;
+    bool owns_loaded_class = false;
+#if DEJAVU_RUN_DEVICE_STRESS
+    if (class_name == kStressClassName) {
+        loaded_class = stress_class;
+    } else
+#endif
+    {
+        loaded_class = load_class(env, class_name, loader);
+        owns_loaded_class = loaded_class != nullptr;
+    }
+    if (env->ExceptionCheck() || loaded_class == nullptr) {
+        env->ExceptionClear();
+        if (owns_loaded_class) {
+            env->DeleteLocalRef(loaded_class);
+        }
+        set_error(error, "target class not found");
+        return false;
+    }
+    jclass target_class = static_cast<jclass>(loaded_class);
+    bool is_static = false;
+    jmethodID target_id = env->GetMethodID(target_class, method_name.c_str(), signature.c_str());
+    if (target_id == nullptr) {
+        env->ExceptionClear();
+        target_id = env->GetStaticMethodID(target_class, method_name.c_str(), signature.c_str());
+        is_static = true;
+    }
+    if (target_id == nullptr) {
+        env->ExceptionClear();
+        if (owns_loaded_class) {
+            env->DeleteLocalRef(loaded_class);
+        }
+        set_error(error, "target method and JNI signature not found");
+        return false;
+    }
+    jobject target =
+        env->ToReflectedMethod(target_class, target_id, is_static ? JNI_TRUE : JNI_FALSE);
+    if (owns_loaded_class) {
+        env->DeleteLocalRef(loaded_class);
+    }
+    if (env->ExceptionCheck() || target == nullptr) {
+        env->ExceptionClear();
+        if (target != nullptr) {
+            env->DeleteLocalRef(target);
+        }
+        set_error(error, "unable to reflect target method");
+        return false;
+    }
+    const bool ok = backend->deoptimize(env, target);
+    const bool had_exception = env->ExceptionCheck() == JNI_TRUE;
+    if (had_exception) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(target);
+    if (had_exception) {
+        set_error(error, "LSPlant deoptimize threw an exception");
+        return false;
+    }
+    if (deoptimized != nullptr) {
+        *deoptimized = ok;
+    }
+    return true;
+}
+
 HookManager::HookManager() : impl_(new(std::nothrow) Impl()) {
     if (impl_ != nullptr) {
         impl_->owner = this;
@@ -458,6 +536,7 @@ bool HookManager::start_control(JNIEnv *env, jobject app_class_loader, const std
     };
     const Registration registrations[] = {
         {"install", Impl::lua_install},
+        {"deoptimize", Impl::lua_deoptimize},
         {"list", Impl::lua_list},
         {"remove", Impl::lua_remove},
         {"uninstall", Impl::lua_uninstall},

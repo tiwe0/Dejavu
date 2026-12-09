@@ -40,8 +40,9 @@ static bool PublishObserved() {
 // Only the instrument routing machine is stubbed; its lifecycle entry point is
 // extracted verbatim, including the same guard used in production.
 struct InstrumentRouting : InlineHookRouting {
-    InstrumentRouting(Interceptor::Entry *entry, dobby_instrument_callback_t)
-        : InlineHookRouting(entry, replacement) {
+    InstrumentRouting(Interceptor::Entry *entry, dobby_instrument_callback_t,
+                      bool atomic_patch = false)
+        : InlineHookRouting(entry, replacement, atomic_patch) {
     }
 };
 #include <dobby-instrument.h>
@@ -91,6 +92,8 @@ static void RejectNested() {
         assert(DobbyHookWithPrepare(target, reinterpret_cast<void *>(replacement), NeverPrepare,
                                     nullptr) == dejavu_dobby::kHookMutationReentrant);
         assert(DobbyInstrument(target, nullptr) == dejavu_dobby::kHookMutationReentrant);
+        assert(DobbyInstrumentWithPrepare(target, nullptr, NeverPrepare, nullptr) ==
+               dejavu_dobby::kHookMutationReentrant);
         assert(DobbyDestroy(target) == dejavu_dobby::kHookMutationReentrant);
         assert(DobbyIsHooked(target) == (target == outer_target && gInterceptor.find(source) &&
                                                  gInterceptor.find(source)->bytes_published
@@ -162,7 +165,22 @@ int main() {
         assert(DobbyDestroy(outer_target) == 0);
         test_os_observer = nullptr;
         Delete(active_trampoline);
+        Reset();
+        auto noop_instrument = [](void *, DobbyRegisterContext *) {};
+        test_os_observer = RejectNested;
+        assert(DobbyInstrumentWithPrepare(outer_target, noop_instrument, Prepare, &original) == 0);
+        assert(DobbyIsHooked(outer_target) == 1);
+        assert(DobbyDestroy(outer_target) == 0);
+        assert(DobbyIsHooked(outer_target) == 0);
+        test_os_observer = nullptr;
+        Delete(active_trampoline);
+        Reset();
+        assert(DobbyInstrumentWithPrepare(outer_target, nullptr, Prepare, &original) == -1);
+        assert(std::strcmp(dejavu_dobby::LastHookFailureStage(), "invalid-argument") == 0);
+        assert(DobbyInstrumentWithPrepare(reinterpret_cast<void *>(source + 2), noop_instrument,
+                                          Prepare, &original) == -1);
+        assert(std::strcmp(dejavu_dobby::LastHookFailureStage(), "unaligned-address") == 0);
     }
-    assert(prepare_calls == 2 && rejected_batches >= 20);
+    assert(prepare_calls == 4 && rejected_batches >= 24);
     assert(!dejavu_dobby::hook_mutation_in_progress);
 }
