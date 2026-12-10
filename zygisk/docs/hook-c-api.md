@@ -220,6 +220,39 @@ The implemented String symbols are:
 - `dejavu_hook_set_result_string_mutf8`
 - `dejavu_hook_new_string_mutf8`
 
+### Byte arrays (`byte[]`)
+
+Byte-array helpers read, modify, and allocate Java `byte[]` (`[B`) objects
+without exposing raw JNI handles or pinning Java heap memory:
+
+- **Object-level helpers** (work on any `byte[]` reference from `get_arg_object`,
+  `get_result_object`, `dejavu_hook_call`, or `dejavu_hook_new_byte_array`):
+  - `dejavu_hook_byte_array_length(ctx, array_object, &length)`: reports the
+    array's exact byte length. Null or non-`byte[]` returns
+    `DEJAVU_HOOK_ERROR_TYPE`.
+  - `dejavu_hook_read_byte_array(ctx, array_object, offset, buffer, capacity, &copied)`:
+    copies up to `min(length - offset, capacity)` bytes starting at `offset`
+    into caller-owned `buffer` (supports chunked reads of large arrays with a
+    small stack buffer). `offset > length` returns `DEJAVU_HOOK_ERROR_RANGE`.
+  - `dejavu_hook_write_byte_array(ctx, array_object, offset, data, size)`:
+    mutates `[offset, offset + size)` of an existing `byte[]` in place.
+    Out-of-bounds spans return `DEJAVU_HOOK_ERROR_RANGE`.
+  - `dejavu_hook_new_byte_array(ctx, data, size, &value)`: allocates a new
+    `byte[]` copied from `data` (borrowed for the duration of the callback).
+- **Argument & result convenience helpers**:
+  - `dejavu_hook_get_arg_bytes(ctx, index, buffer, capacity, &size)` and
+    `dejavu_hook_get_result_bytes(ctx, buffer, capacity, &size)`: always report
+    total array length in `*size`. `capacity == 0` performs a length probe and
+    returns `DEJAVU_HOOK_OK`; `capacity < *size` returns
+    `DEJAVU_HOOK_ERROR_RANGE` with `*size` set; `capacity >= *size` copies the
+    entire array (no NUL terminator is added).
+  - `dejavu_hook_set_arg_bytes(ctx, index, data, size)` (valid in `before_hook`),
+    `dejavu_hook_set_result_bytes(ctx, data, size)` / `dejavu_hook_return_bytes(ctx, data, size)`.
+- **Event streaming**:
+  - `dejavu_hook_emit_bytes(ctx, topic, byte_array_object)`: non-blocking binary
+    frame emission mirroring `dejavu_hook_emit`; drops silently when the sink is
+    inactive, non-`byte[]`, or exceeds the event payload limit.
+
 ### Object type checks
 
 Type-check helpers return a boolean/status and never return a class reference.

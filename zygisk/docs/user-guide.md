@@ -246,10 +246,12 @@ local rewrite_id = hookx.replace_arg_int("com.example.Target", "compute", "(I)I"
 - `hookx.force_return_void(class, method, sig)`
 - `hookx.log_string_arg(class, method, sig, index)`
 - `hookx.log_result_int(class, method, sig)`
+- `hookx.log_bytes_arg(class, method, sig, index[, opts])`（支持 `opts.max_bytes`，默认 64，最大 256）
+- `hookx.log_result_bytes(class, method, sig[, opts])`
 - `hookx.sig{args=..., ret=...}`
 
 `hookx.sig` 支持 `"boolean"`、`"byte"`、`"char"`、`"short"`、`"int"`、
-`"long"`、`"float"`、`"double"`、`"void"`、`"String"`，以及任意合法的
+`"long"`、`"float"`、`"double"`、`"void"`、`"String"`、`"byte[]"`，以及任意合法的
 对象/数组 JNI descriptor，例如 `"Landroid/content/Context;"`、`"[I"`、
 `"[Ljava/lang/String;"`。
 

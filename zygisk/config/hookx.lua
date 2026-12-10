@@ -13,6 +13,7 @@ do
             ["double"] = "D",
             ["void"] = "V",
             ["String"] = "Ljava/lang/String;",
+            ["byte[]"] = "[B",
         }
         local c_int_min = -2147483648
         local c_int_max = 2147483647
@@ -437,6 +438,88 @@ static void hookx_log_signed(const char *prefix, long long value) {
             }), 2)
         end
 
+        local bytes_logger_source = [[
+static void hookx_log_bytes(const char *prefix, dejavu_hook_context *context, void *array_object,
+                            unsigned long preview_limit) {
+    char out[640];
+    unsigned long pos = 0;
+    while (prefix[pos] != '\0' && pos + 1 < sizeof(out)) {
+        out[pos] = prefix[pos];
+        ++pos;
+    }
+    if (array_object == 0) {
+        const char *null_text = " <null>";
+        for (unsigned long i = 0; null_text[i] != '\0' && pos + 1 < sizeof(out); ++i) {
+            out[pos++] = null_text[i];
+        }
+        out[pos] = '\0';
+        dejavu_hook_log(out);
+        return;
+    }
+    unsigned long total = 0;
+    if (dejavu_hook_byte_array_length(context, array_object, &total) != DEJAVU_HOOK_OK) {
+        return;
+    }
+    unsigned char raw[256];
+    if (preview_limit > sizeof(raw)) {
+        preview_limit = sizeof(raw);
+    }
+    unsigned long copied = 0;
+    if (preview_limit > 0 &&
+        dejavu_hook_read_byte_array(context, array_object, 0, raw, preview_limit, &copied) !=
+            DEJAVU_HOOK_OK) {
+        return;
+    }
+    const char *len_tag = " len=";
+    for (unsigned long i = 0; len_tag[i] != '\0' && pos + 1 < sizeof(out); ++i) {
+        out[pos++] = len_tag[i];
+    }
+    char digits[32];
+    unsigned int digit_count = 0;
+    unsigned long long value = (unsigned long long)total;
+    do {
+        digits[digit_count++] = (char)('0' + (value % 10ull));
+        value /= 10ull;
+    } while (value != 0 && digit_count < sizeof(digits));
+    while (digit_count != 0 && pos + 1 < sizeof(out)) {
+        out[pos++] = digits[--digit_count];
+    }
+    const char *hex_tag = " hex=";
+    for (unsigned long i = 0; hex_tag[i] != '\0' && pos + 1 < sizeof(out); ++i) {
+        out[pos++] = hex_tag[i];
+    }
+    const char *hex_digits = "0123456789abcdef";
+    for (unsigned long i = 0; i < copied && pos + 2 < sizeof(out); ++i) {
+        out[pos++] = hex_digits[(raw[i] >> 4) & 0xf];
+        out[pos++] = hex_digits[raw[i] & 0xf];
+    }
+    if (total > copied && pos + 3 < sizeof(out)) {
+        out[pos++] = '.';
+        out[pos++] = '.';
+        out[pos++] = '.';
+    }
+    out[pos] = '\0';
+    dejavu_hook_log(out);
+}
+]]
+
+        local function ensure_preview_limit(opts, helper_name, level)
+            if opts == nil then
+                return 64
+            end
+            if type(opts) ~= "table" then
+                fail(helper_name .. " options must be a table", (level or 1) + 1)
+            end
+            if opts.max_bytes == nil then
+                return 64
+            end
+            local limit = ensure_integer("max_bytes", opts.max_bytes, (level or 1) + 1)
+            if limit < 0 or limit > 256 then
+                fail("max_bytes must be between 0 and 256", (level or 1) + 1)
+            end
+            return limit
+        end
+
         function hookx.log_result_int(class_name, method_name, signature)
             local parsed_signature = ensure_target(class_name, method_name, signature, 2)
             require_return_descriptor(parsed_signature, "I", "hookx.log_result_int", 2)
@@ -448,6 +531,46 @@ static void hookx_log_signed(const char *prefix, long long value) {
                 "    hookx_log_signed(" ..
                     c_string("hookx.log_result_int value=") ..
                     ", (long long)value);",
+                "    return DEJAVU_HOOK_OK;",
+                "}",
+            }), 2)
+        end
+
+        function hookx.log_bytes_arg(class_name, method_name, signature, index, opts)
+            local parsed_signature = ensure_target(class_name, method_name, signature, 2)
+            local arg_index = ensure_arg_index(
+                parsed_signature,
+                ensure_non_negative_index(index, 2),
+                "hookx.log_bytes_arg",
+                2)
+            require_arg_descriptor(parsed_signature, arg_index, "[B", "hookx.log_bytes_arg", 2)
+            local preview_limit = ensure_preview_limit(opts, "hookx.log_bytes_arg", 2)
+            return install_generated(class_name, method_name, signature, build_source({
+                bytes_logger_source,
+                "int before_hook(dejavu_hook_context *context) {",
+                "    void *array = 0;",
+                "    DEJAVU_HOOK_TRY(dejavu_hook_get_arg_object(context, " ..
+                    arg_index .. ", &array));",
+                "    hookx_log_bytes(" ..
+                    c_string("hookx.log_bytes_arg") ..
+                    ", context, array, " .. preview_limit .. "ul);",
+                "    return DEJAVU_HOOK_OK;",
+                "}",
+            }), 2)
+        end
+
+        function hookx.log_result_bytes(class_name, method_name, signature, opts)
+            local parsed_signature = ensure_target(class_name, method_name, signature, 2)
+            require_return_descriptor(parsed_signature, "[B", "hookx.log_result_bytes", 2)
+            local preview_limit = ensure_preview_limit(opts, "hookx.log_result_bytes", 2)
+            return install_generated(class_name, method_name, signature, build_source({
+                bytes_logger_source,
+                "int after_hook(dejavu_hook_context *context) {",
+                "    void *array = 0;",
+                "    DEJAVU_HOOK_TRY(dejavu_hook_get_result_object(context, &array));",
+                "    hookx_log_bytes(" ..
+                    c_string("hookx.log_result_bytes") ..
+                    ", context, array, " .. preview_limit .. "ul);",
                 "    return DEJAVU_HOOK_OK;",
                 "}",
             }), 2)

@@ -54,12 +54,20 @@ int compile_runtime_helpers(dejavu_hook_context *context) {
     argument.value.string_value.data = "x";
     argument.value.string_value.size = 1;
     result.kind = DEJAVU_HOOK_VALUE_VOID;
-    DEJAVU_HOOK_TRY(dejavu_hook_get_arg_string_mutf8(
-        context, 0, buffer, sizeof(buffer), &size));
+    DEJAVU_HOOK_TRY(dejavu_hook_get_arg_string_mutf8(context, 0, buffer, sizeof(buffer), &size));
     DEJAVU_HOOK_TRY(dejavu_hook_set_arg_string_mutf8(context, 0, buffer, size));
     DEJAVU_HOOK_TRY(dejavu_hook_new_string_mutf8(context, buffer, size, &object));
-    DEJAVU_HOOK_TRY(dejavu_hook_is_instance_of(
-        context, object, "java.lang.String", &is_instance));
+    DEJAVU_HOOK_TRY(dejavu_hook_byte_array_length(context, object, &size));
+    DEJAVU_HOOK_TRY(dejavu_hook_read_byte_array(context, object, 0, buffer, sizeof(buffer), &size));
+    DEJAVU_HOOK_TRY(dejavu_hook_write_byte_array(context, object, 0, buffer, size));
+    DEJAVU_HOOK_TRY(dejavu_hook_new_byte_array(context, buffer, size, &object));
+    DEJAVU_HOOK_TRY(dejavu_hook_get_arg_bytes(context, 0, buffer, sizeof(buffer), &size));
+    DEJAVU_HOOK_TRY(dejavu_hook_set_arg_bytes(context, 0, buffer, size));
+    DEJAVU_HOOK_TRY(dejavu_hook_get_result_bytes(context, buffer, sizeof(buffer), &size));
+    DEJAVU_HOOK_TRY(dejavu_hook_set_result_bytes(context, buffer, size));
+    DEJAVU_HOOK_TRY(dejavu_hook_return_bytes(context, buffer, size));
+    DEJAVU_HOOK_TRY(dejavu_hook_emit_bytes(context, "bytes", object));
+    DEJAVU_HOOK_TRY(dejavu_hook_is_instance_of(context, object, "java.lang.String", &is_instance));
     (void)is_instance;
     (void)argument;
     (void)result;

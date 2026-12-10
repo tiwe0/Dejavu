@@ -92,6 +92,44 @@ bool string_to_utf8(JNIEnv *env, jstring value, std::string *out) {
     return high_surrogate == 0 || append_utf8(0xfffd, out);
 }
 
+bool byte_array_to_bytes(JNIEnv *env, jbyteArray value, std::string *out) {
+    jclass byte_array_class = env->FindClass("[B");
+    if (byte_array_class == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
+    const bool is_bytes = env->IsInstanceOf(value, byte_array_class) == JNI_TRUE;
+    const bool instance_threw = env->ExceptionCheck() == JNI_TRUE;
+    if (instance_threw) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(byte_array_class);
+    if (instance_threw || !is_bytes) {
+        return false;
+    }
+    const jsize length = env->GetArrayLength(value);
+    if (env->ExceptionCheck() || length < 0) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (static_cast<size_t>(length) > HookEventSink::kMaximumPayloadBytes) {
+        return false;
+    }
+    out->resize(static_cast<size_t>(length));
+    for (jsize start = 0; start < length;) {
+        const jsize count = std::min<jsize>(length - start, 4096);
+        env->GetByteArrayRegion(value, start, count,
+                                reinterpret_cast<jbyte *>(out->data() + start));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            out->clear();
+            return false;
+        }
+        start += count;
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" int dejavu_hook_emit(dejavu_hook_context *context, const char *topic,
@@ -116,6 +154,28 @@ extern "C" int dejavu_hook_emit(dejavu_hook_context *context, const char *topic,
         return DEJAVU_HOOK_OK;
     }
     sink.emit(topic, text.data(), text.size());
+    return DEJAVU_HOOK_OK;
+}
+
+extern "C" int dejavu_hook_emit_bytes(dejavu_hook_context *context, const char *topic,
+                                      void *byte_array_object) {
+    if (context == nullptr || context->env == nullptr || topic == nullptr) {
+        return DEJAVU_HOOK_ERROR_ARGUMENT;
+    }
+    if (byte_array_object == nullptr) {
+        return DEJAVU_HOOK_OK;
+    }
+    auto &sink = HookEventSink::instance();
+    if (!sink.active()) {
+        sink.record_drop();
+        return DEJAVU_HOOK_OK;
+    }
+    std::string bytes;
+    if (!byte_array_to_bytes(context->env, static_cast<jbyteArray>(byte_array_object), &bytes)) {
+        sink.record_drop();
+        return DEJAVU_HOOK_OK;
+    }
+    sink.emit(topic, bytes.data(), bytes.size());
     return DEJAVU_HOOK_OK;
 }
 

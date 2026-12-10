@@ -94,6 +94,12 @@ bash "${ROOT_DIR}/tests/test-lua-rpc-bindings.sh"
     "${OUT_DIR}/ikcp.o" -o "${OUT_DIR}/stream_service_test"
 "${OUT_DIR}/stream_service_test"
 bash "${ROOT_DIR}/tests/test-hook-events.sh"
+"${CXX}" -std=c++17 -Wall -Wextra -Werror \
+    -I"${ROOT_DIR}/tests/event-stubs" -I"${ROOT_DIR}/include" -I"${PROJECT_DIR}/include" \
+    "${ROOT_DIR}/src/hook_api_bytes.cpp" \
+    "${ROOT_DIR}/tests/hook_api_bytes_test.cpp" \
+    -o "${OUT_DIR}/hook_api_bytes_test"
+"${OUT_DIR}/hook_api_bytes_test"
 bash "${ROOT_DIR}/tests/test-lua-stream-waits.sh"
 
 "${CXX}" \

@@ -75,6 +75,22 @@ extern int dejavu_hook_set_result_string_mutf8(
     dejavu_hook_context *, const char *, unsigned long);
 extern int dejavu_hook_new_string_mutf8(
     dejavu_hook_context *, const char *, unsigned long, void **);
+extern int dejavu_hook_byte_array_length(
+    dejavu_hook_context *, void *, unsigned long *);
+extern int dejavu_hook_read_byte_array(
+    dejavu_hook_context *, void *, unsigned long, void *, unsigned long, unsigned long *);
+extern int dejavu_hook_write_byte_array(
+    dejavu_hook_context *, void *, unsigned long, const void *, unsigned long);
+extern int dejavu_hook_new_byte_array(
+    dejavu_hook_context *, const void *, unsigned long, void **);
+extern int dejavu_hook_get_arg_bytes(
+    dejavu_hook_context *, unsigned int, void *, unsigned long, unsigned long *);
+extern int dejavu_hook_set_arg_bytes(
+    dejavu_hook_context *, unsigned int, const void *, unsigned long);
+extern int dejavu_hook_get_result_bytes(
+    dejavu_hook_context *, void *, unsigned long, unsigned long *);
+extern int dejavu_hook_set_result_bytes(
+    dejavu_hook_context *, const void *, unsigned long);
 extern int dejavu_hook_is_instance_of(
     dejavu_hook_context *, void *, const char *, int *);
 extern int dejavu_hook_call(
@@ -164,11 +180,17 @@ static inline int dejavu_hook_return_null(dejavu_hook_context *context) {
 static inline int dejavu_hook_return_void(dejavu_hook_context *context) {
     return dejavu_hook_set_result_void(context);
 }
+static inline int dejavu_hook_return_bytes(
+    dejavu_hook_context *context, const void *data, unsigned long size) {
+    return dejavu_hook_set_result_bytes(context, data, size);
+}
 extern void dejavu_hook_log(const char *message);
-/* Non-blocking event sink: serializes the String and enqueues one frame; a
- * worker thread owns the socket. Always returns OK for a valid String so a
- * dropped event never turns into a logged hook failure. */
+/* Non-blocking event sink: serializes the String or byte[] and enqueues one
+ * frame; a worker thread owns the socket. Always returns OK for a valid object
+ * so a dropped event never turns into a logged hook failure. */
 extern int dejavu_hook_emit(dejavu_hook_context *context, const char *topic, void *string_object);
+extern int dejavu_hook_emit_bytes(dejavu_hook_context *context, const char *topic,
+                                  void *byte_array_object);
 extern int dejavu_hook_emit_text(dejavu_hook_context *context, const char *topic,
                                  const char *data, unsigned long size);
 #line 1 "hook.c"
@@ -306,10 +328,24 @@ bool dejavu_hook_api_register_symbols(DejavuRuntime *runtime, dejavu_engine *eng
          reinterpret_cast<const void *>(dejavu_hook_set_result_string_mutf8)},
         {"dejavu_hook_new_string_mutf8",
          reinterpret_cast<const void *>(dejavu_hook_new_string_mutf8)},
+        {"dejavu_hook_byte_array_length",
+         reinterpret_cast<const void *>(dejavu_hook_byte_array_length)},
+        {"dejavu_hook_read_byte_array",
+         reinterpret_cast<const void *>(dejavu_hook_read_byte_array)},
+        {"dejavu_hook_write_byte_array",
+         reinterpret_cast<const void *>(dejavu_hook_write_byte_array)},
+        {"dejavu_hook_new_byte_array", reinterpret_cast<const void *>(dejavu_hook_new_byte_array)},
+        {"dejavu_hook_get_arg_bytes", reinterpret_cast<const void *>(dejavu_hook_get_arg_bytes)},
+        {"dejavu_hook_set_arg_bytes", reinterpret_cast<const void *>(dejavu_hook_set_arg_bytes)},
+        {"dejavu_hook_get_result_bytes",
+         reinterpret_cast<const void *>(dejavu_hook_get_result_bytes)},
+        {"dejavu_hook_set_result_bytes",
+         reinterpret_cast<const void *>(dejavu_hook_set_result_bytes)},
         {"dejavu_hook_is_instance_of", reinterpret_cast<const void *>(dejavu_hook_is_instance_of)},
         {"dejavu_hook_call", reinterpret_cast<const void *>(dejavu_hook_call)},
         {"dejavu_hook_log", reinterpret_cast<const void *>(dejavu_hook_log)},
         {"dejavu_hook_emit", reinterpret_cast<const void *>(dejavu_hook_emit)},
+        {"dejavu_hook_emit_bytes", reinterpret_cast<const void *>(dejavu_hook_emit_bytes)},
         {"dejavu_hook_emit_text", reinterpret_cast<const void *>(dejavu_hook_emit_text)},
     };
     for (const HookSymbol &symbol : symbols) {

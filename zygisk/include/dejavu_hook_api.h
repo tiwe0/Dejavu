@@ -84,6 +84,20 @@ int dejavu_hook_set_result_string_mutf8(dejavu_hook_context *context, const char
                                         size_t size);
 int dejavu_hook_new_string_mutf8(dejavu_hook_context *context, const char *data, size_t size,
                                  void **value);
+int dejavu_hook_byte_array_length(dejavu_hook_context *context, void *array_object, size_t *length);
+int dejavu_hook_read_byte_array(dejavu_hook_context *context, void *array_object, size_t offset,
+                                void *buffer, size_t capacity, size_t *copied);
+int dejavu_hook_write_byte_array(dejavu_hook_context *context, void *array_object, size_t offset,
+                                 const void *data, size_t size);
+int dejavu_hook_new_byte_array(dejavu_hook_context *context, const void *data, size_t size,
+                               void **value);
+int dejavu_hook_get_arg_bytes(dejavu_hook_context *context, unsigned int index, void *buffer,
+                              size_t capacity, size_t *size);
+int dejavu_hook_set_arg_bytes(dejavu_hook_context *context, unsigned int index, const void *data,
+                              size_t size);
+int dejavu_hook_get_result_bytes(dejavu_hook_context *context, void *buffer, size_t capacity,
+                                 size_t *size);
+int dejavu_hook_set_result_bytes(dejavu_hook_context *context, const void *data, size_t size);
 int dejavu_hook_is_instance_of(dejavu_hook_context *context, void *object, const char *class_name,
                                int *result);
 int dejavu_hook_call(dejavu_hook_context *context, unsigned int flags, void *receiver,
@@ -176,6 +190,11 @@ static inline int dejavu_hook_return_void(dejavu_hook_context *context) {
     return dejavu_hook_set_result_void(context);
 }
 
+static inline int dejavu_hook_return_bytes(dejavu_hook_context *context, const void *data,
+                                           size_t size) {
+    return dejavu_hook_set_result_bytes(context, data, size);
+}
+
 void dejavu_hook_log(const char *message);
 
 /*
@@ -187,6 +206,8 @@ void dejavu_hook_log(const char *message);
  * dropped, so event delivery can never turn into a hook failure.
  */
 int dejavu_hook_emit(dejavu_hook_context *context, const char *topic, void *string_object);
+int dejavu_hook_emit_bytes(dejavu_hook_context *context, const char *topic,
+                           void *byte_array_object);
 int dejavu_hook_emit_text(dejavu_hook_context *context, const char *topic, const char *data,
                           unsigned long size);
 

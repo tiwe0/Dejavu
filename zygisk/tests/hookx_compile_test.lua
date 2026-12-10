@@ -51,6 +51,11 @@ extern void dejavu_hook_log(const char *message);
 extern int dejavu_hook_get_arg_string_mutf8(
     dejavu_hook_context *, unsigned int, char *, unsigned long, unsigned long *);
 extern int dejavu_hook_get_result_int(dejavu_hook_context *, int *);
+extern int dejavu_hook_get_arg_object(dejavu_hook_context *, unsigned int, void **);
+extern int dejavu_hook_get_result_object(dejavu_hook_context *, void **);
+extern int dejavu_hook_byte_array_length(dejavu_hook_context *, void *, unsigned long *);
+extern int dejavu_hook_read_byte_array(
+    dejavu_hook_context *, void *, unsigned long, void *, unsigned long, unsigned long *);
 #define DEJAVU_HOOK_TRY(expression)                 \
     do {                                            \
         int dejavu_hook_status__ = (expression);    \
@@ -82,5 +87,11 @@ compile_generated_source("hookx.log_string_arg", installs[#installs].source)
 
 hookx.log_result_int("com.example.Target", "compute", "(I)I")
 compile_generated_source("hookx.log_result_int", installs[#installs].source)
+
+hookx.log_bytes_arg("com.example.Crypto", "update", "([B)V", 0, { max_bytes = 32 })
+compile_generated_source("hookx.log_bytes_arg", installs[#installs].source)
+
+hookx.log_result_bytes("com.example.Crypto", "doFinal", "([B)[B", { max_bytes = 128 })
+compile_generated_source("hookx.log_result_bytes", installs[#installs].source)
 
 print("OK: hookx generated C compiles without stddef helpers")

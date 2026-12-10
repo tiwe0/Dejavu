@@ -195,4 +195,36 @@ expect_error("hookx.log_result_int requires return type I", function()
     hookx.log_result_int("com.example.Target", "bad", "(I)Z")
 end)
 
+assert(hookx.sig{ args = {"byte[]", "int"}, ret = "byte[]" } == "([BI)[B")
+
+local bytes_arg_id = hookx.log_bytes_arg(
+    "javax.crypto.Cipher",
+    "doFinal",
+    "([B)[B",
+    0,
+    { max_bytes = 32 })
+assert(bytes_arg_id == 1009)
+assert(last_source():find("int before_hook", 1, true))
+assert(last_source():find("dejavu_hook_get_arg_object(context, 0, &array)", 1, true))
+assert(last_source():find("dejavu_hook_byte_array_length(", 1, true))
+assert(last_source():find("dejavu_hook_read_byte_array(", 1, true))
+assert(last_source():find("32ul", 1, true))
+assert(last_source():find("size_t", 1, true) == nil)
+expect_error("hookx.log_bytes_arg requires argument #0 to be [B", function()
+    hookx.log_bytes_arg("com.example.Target", "bad", "(Ljava/lang/String;)V", 0)
+end)
+expect_error("max_bytes must be between 0 and 256", function()
+    hookx.log_bytes_arg("com.example.Target", "bad", "([B)V", 0, { max_bytes = 512 })
+end)
+
+local bytes_res_id = hookx.log_result_bytes("javax.crypto.Cipher", "doFinal", "([B)[B")
+assert(bytes_res_id == 1010)
+assert(last_source():find("int after_hook", 1, true))
+assert(last_source():find("dejavu_hook_get_result_object(context, &array)", 1, true))
+assert(last_source():find("64ul", 1, true))
+assert(last_source():find("size_t", 1, true) == nil)
+expect_error("hookx.log_result_bytes requires return type [B", function()
+    hookx.log_result_bytes("com.example.Target", "bad", "([B)V")
+end)
+
 print("OK: hookx Lua helpers")

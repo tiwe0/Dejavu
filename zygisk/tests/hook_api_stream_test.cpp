@@ -131,4 +131,44 @@ int main() {
     send(env);
     assert(emitted == 0 && dropped == 1 && env.regions == 0);
     std::puts("OK: inactive event sinks skip Java serialization");
+
+    // dejavu_hook_emit_bytes coverage: raw binary with NUL, chunked read, limit, drop, recovery.
+    enabled = true;
+    reset();
+    dejavu_hook_context bctx{};
+    bctx.env = &env;
+    env.byte_array_value = true;
+    env.bytes = std::string("\x00\x01\xfe\xff"
+                            "hello",
+                            9);
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", &env) == DEJAVU_HOOK_OK);
+    assert(emitted == 1 && dropped == 0 && captured == env.bytes);
+
+    reset();
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", nullptr) == DEJAVU_HOOK_OK);
+    assert(emitted == 0 && dropped == 0);
+
+    reset();
+    env.byte_array_value = false;
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", &env) == DEJAVU_HOOK_OK);
+    assert(emitted == 0 && dropped == 1);
+    env.byte_array_value = true;
+
+    reset();
+    env.bytes.assign(HookEventSink::kMaximumPayloadBytes + 1, '\xaa');
+    env.regions = 0;
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", &env) == DEJAVU_HOOK_OK);
+    assert(emitted == 0 && dropped == 1 && env.regions == 0);
+
+    reset();
+    env.bytes.assign(8192, '\x5a');
+    env.failure = JNIEnv::Failure::array_region;
+    env.fail_region = 2;
+    env.regions = 0;
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", &env) == DEJAVU_HOOK_OK);
+    assert(emitted == 0 && dropped == 1 && !env.pending_exception);
+    env.failure = JNIEnv::Failure::none;
+    assert(dejavu_hook_emit_bytes(&bctx, "bin", &env) == DEJAVU_HOOK_OK);
+    assert(emitted == 1 && captured.size() == 8192);
+    std::puts("OK: hook byte[] events emit raw bytes, enforce limits and recover from JNI errors");
 }
